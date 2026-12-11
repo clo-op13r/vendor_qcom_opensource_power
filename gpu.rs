@@ -46,6 +46,13 @@ pub fn steps_hz() -> &'static [i64] {
     })
 }
 
+/// The lowest step at or above `percent` of the maximum clock, or 0 without a table.
+pub fn step_at_percent(percent: i64) -> usize {
+    let steps = steps_hz();
+    let target = (steps.last().copied().unwrap_or(0) * percent + 99) / 100;
+    steps.iter().position(|&f| f > 0 && f >= target).unwrap_or(0)
+}
+
 /// The driver frequencies from MIN_FLOOR_PERCENT of the maximum up, after a leading 0.
 pub fn levels_from_table(contents: &str) -> Option<Vec<i64>> {
     let mut frequencies: Vec<i64> = contents

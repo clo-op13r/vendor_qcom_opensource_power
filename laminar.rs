@@ -23,6 +23,9 @@ const EXPENSIVE_RENDERING_LEASE: Duration = Duration::from_millis(100);
 // Vote only for a stream of blurred frames. Single composites, like the ones region sampling
 // causes a few times a second on an idle screen, are not worth a GPU floor.
 const EXPENSIVE_STREAM_GAP: Duration = Duration::from_millis(50);
+// Blurred frames vote for this share of the maximum GPU clock: the governor ramps too slowly
+// for a shade animation, whose own frames need most of the GPU at large resolutions.
+const EXPENSIVE_RENDERING_GPU_PERCENT: i64 = 75;
 // Input events renew the touch vote about every 100 ms while a finger is down.
 const INTERACTION_GPU_LEASE: Duration = Duration::from_millis(150);
 
@@ -139,7 +142,11 @@ impl Laminar {
             let now = monotonic_ns();
             let last = LAST_EXPENSIVE_FRAME_NS.swap(now, Ordering::Relaxed);
             if now - last < EXPENSIVE_STREAM_GAP.as_nanos() as i64 {
-                gpu::vote(Owner::ExpensiveRendering, 1, EXPENSIVE_RENDERING_LEASE);
+                gpu::vote(
+                    Owner::ExpensiveRendering,
+                    gpu::step_at_percent(EXPENSIVE_RENDERING_GPU_PERCENT),
+                    EXPENSIVE_RENDERING_LEASE,
+                );
             }
         }
         {
