@@ -23,9 +23,10 @@ const EXPENSIVE_RENDERING_LEASE: Duration = Duration::from_millis(100);
 // Vote only for a stream of blurred frames. Single composites, like the ones region sampling
 // causes a few times a second on an idle screen, are not worth a GPU floor.
 const EXPENSIVE_STREAM_GAP: Duration = Duration::from_millis(50);
-// Blurred frames vote for this share of the maximum GPU clock: the governor ramps too slowly
-// for a shade animation, whose own frames need most of the GPU at large resolutions.
-const EXPENSIVE_RENDERING_GPU_PERCENT: i64 = 75;
+// Blurred frames vote for the share of the maximum GPU clock in this property, or the lowest step
+// without it. Large panels set it: the governor ramps too slowly for a shade animation over blur,
+// whose own frames need most of the GPU there.
+const EXPENSIVE_RENDERING_GPU_PERCENT_PROP: &str = "ro.vendor.power.laminar.blur_gpu_percent";
 // Input events renew the touch vote about every 100 ms while a finger is down.
 const INTERACTION_GPU_LEASE: Duration = Duration::from_millis(150);
 
@@ -66,6 +67,14 @@ fn set_util_min(tid: i32, value: i32) {
 
 static EXPENSIVE_RENDERING: AtomicBool = AtomicBool::new(false);
 static LAST_EXPENSIVE_FRAME_NS: AtomicI64 = AtomicI64::new(i64::MIN / 2);
+
+fn expensive_rendering_step() -> usize {
+    static STEP: OnceLock<usize> = OnceLock::new();
+    *STEP.get_or_init(|| {
+        let percent = crate::perf::get_prop_int(EXPENSIVE_RENDERING_GPU_PERCENT_PROP, 0);
+        if (1..=100).contains(&percent) { gpu::step_at_percent(percent as i64).max(1) } else { 1 }
+    })
+}
 
 fn monotonic_ns() -> i64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -144,7 +153,7 @@ impl Laminar {
             if now - last < EXPENSIVE_STREAM_GAP.as_nanos() as i64 {
                 gpu::vote(
                     Owner::ExpensiveRendering,
-                    gpu::step_at_percent(EXPENSIVE_RENDERING_GPU_PERCENT),
+                    expensive_rendering_step(),
                     EXPENSIVE_RENDERING_LEASE,
                 );
             }
