@@ -28,7 +28,6 @@ pub const DEFAULT_LEASE: Duration = Duration::from_millis(250);
 pub enum Owner {
     Session(u64),
     ExpensiveRendering,
-    Interaction,
 }
 
 /// Index 0 is no vote: the governor picks the clock. Read once, the table does not change.
@@ -187,7 +186,7 @@ mod tests {
         let mut state = State::default();
         let later = Instant::now() + Duration::from_secs(1);
         state.votes.insert(Owner::Session(1), (2, later));
-        state.votes.insert(Owner::Interaction, (1, later));
+        state.votes.insert(Owner::ExpensiveRendering, (1, later));
         assert_eq!(state.top(), 2);
         state.votes.remove(&Owner::Session(1));
         assert_eq!(state.top(), 1);

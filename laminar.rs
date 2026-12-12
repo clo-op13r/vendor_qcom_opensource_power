@@ -23,8 +23,6 @@ const EXPENSIVE_RENDERING_LEASE: Duration = Duration::from_millis(100);
 // Vote only for a stream of blurred frames. Single composites, like the ones region sampling
 // causes a few times a second on an idle screen, are not worth a GPU floor.
 const EXPENSIVE_STREAM_GAP: Duration = Duration::from_millis(50);
-// Input events renew the touch vote about every 100 ms while a finger is down.
-const INTERACTION_GPU_LEASE: Duration = Duration::from_millis(150);
 
 const SCHED_FLAG_KEEP_ALL: u64 = 0x18;
 const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
@@ -75,13 +73,6 @@ pub fn set_expensive_rendering(expected: bool) {
     if !expected {
         gpu::vote(Owner::ExpensiveRendering, 0, EXPENSIVE_RENDERING_LEASE);
     }
-}
-
-/// Touch input: hold a GPU floor briefly so the first frames of a gesture do not wait for the
-/// GPU clock to ramp up.
-pub fn interaction(duration_ms: i32) {
-    let lease = INTERACTION_GPU_LEASE.max(Duration::from_millis(duration_ms.max(0) as u64));
-    gpu::vote(Owner::Interaction, 1, lease);
 }
 
 struct State {

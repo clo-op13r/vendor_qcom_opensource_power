@@ -174,10 +174,9 @@ impl IPower for Power {
 
     fn setBoost(&self, boost: Boost, durationMs: i32) -> binder::Result<()> {
         power_ext::set_boost(boost, durationMs);
-        match boost {
-            // Sent for every batch of input events, so not logged.
-            Boost::INTERACTION => laminar::interaction(durationMs),
-            _ => debug!("setBoost {boost:?} {durationMs}"),
+        // Device extensions still receive interaction hints. Laminar votes based on frames.
+        if boost != Boost::INTERACTION {
+            debug!("setBoost {boost:?} {durationMs}");
         }
         Ok(())
     }
