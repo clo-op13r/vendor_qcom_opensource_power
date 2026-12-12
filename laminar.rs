@@ -11,7 +11,6 @@ use crate::floors::{should_apply, Floors, MAX_FLOOR};
 use crate::gpu::{self, Owner};
 use log::warn;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -59,17 +58,34 @@ fn set_util_min(tid: i32, value: i32) {
     }
 }
 
-static EXPENSIVE_RENDERING: AtomicBool = AtomicBool::new(false);
-static LAST_EXPENSIVE_FRAME_NS: AtomicI64 = AtomicI64::new(i64::MIN / 2);
-
-fn monotonic_ns() -> i64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_nanos() as i64
+struct ExpensiveRendering {
+    enabled: bool,
+    last_frame: Option<(Owner, Instant)>,
 }
+
+impl ExpensiveRendering {
+    fn report(&mut self, owner: Owner, now: Instant) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let last = self.last_frame.replace((owner, now));
+        last.is_some_and(|(previous, at)| {
+            previous == owner && now.saturating_duration_since(at) < EXPENSIVE_STREAM_GAP
+        })
+    }
+}
+
+static EXPENSIVE_RENDERING: Mutex<ExpensiveRendering> =
+    Mutex::new(ExpensiveRendering { enabled: false, last_frame: None });
 
 /// Sent just before SurfaceFlinger composes blur or a color conversion on the GPU.
 pub fn set_expensive_rendering(expected: bool) {
-    EXPENSIVE_RENDERING.store(expected, Ordering::Relaxed);
+    let mut rendering = EXPENSIVE_RENDERING.lock().unwrap();
+    if rendering.enabled == expected {
+        return;
+    }
+    rendering.enabled = expected;
+    rendering.last_frame = None;
     if !expected {
         gpu::vote(Owner::ExpensiveRendering, 0, EXPENSIVE_RENDERING_LEASE);
     }
@@ -96,13 +112,15 @@ impl State {
 
 pub struct Laminar {
     owner: Owner,
+    tracks_composition: bool,
     state: Mutex<State>,
 }
 
 impl Laminar {
-    pub fn new(id: u64, threads: &[i32]) -> Arc<Laminar> {
+    pub fn new(id: u64, threads: &[i32], tracks_composition: bool) -> Arc<Laminar> {
         Arc::new(Laminar {
             owner: Owner::Session(id),
+            tracks_composition,
             state: Mutex::new(State {
                 threads: threads.to_vec(),
                 floors: Floors::default(),
@@ -131,10 +149,9 @@ impl Laminar {
     }
 
     pub fn report(self: &Arc<Self>, actual_nanos: i64, cpu_nanos: i64, gpu_nanos: i64) {
-        if EXPENSIVE_RENDERING.load(Ordering::Relaxed) {
-            let now = monotonic_ns();
-            let last = LAST_EXPENSIVE_FRAME_NS.swap(now, Ordering::Relaxed);
-            if now - last < EXPENSIVE_STREAM_GAP.as_nanos() as i64 {
+        if self.tracks_composition && gpu_nanos > 0 {
+            let mut rendering = EXPENSIVE_RENDERING.lock().unwrap();
+            if rendering.report(self.owner, Instant::now()) {
                 gpu::vote(Owner::ExpensiveRendering, 1, EXPENSIVE_RENDERING_LEASE);
             }
         }
@@ -202,6 +219,25 @@ impl Laminar {
         let mut deadlines = timer.deadlines.lock().unwrap();
         deadlines.insert(self.owner, (Instant::now() + IDLE_RESET, Arc::downgrade(self)));
         timer.changed.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expensive_rendering_requires_consecutive_frames_from_one_session() {
+        let mut rendering = ExpensiveRendering { enabled: false, last_frame: None };
+        let now = Instant::now();
+        let a = Owner::Session(1);
+        let b = Owner::Session(2);
+        assert!(!rendering.report(a, now));
+        rendering.enabled = true;
+        assert!(!rendering.report(a, now));
+        assert!(!rendering.report(b, now + Duration::from_millis(10)));
+        assert!(rendering.report(b, now + Duration::from_millis(20)));
+        assert!(!rendering.report(b, now + Duration::from_millis(100)));
     }
 }
 

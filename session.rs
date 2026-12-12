@@ -206,7 +206,7 @@ pub struct PowerHintSession {
 }
 
 impl PowerHintSession {
-    pub fn new(threads: &[i32], duration_nanos: i64) -> PowerHintSession {
+    pub fn new(threads: &[i32], duration_nanos: i64, tracks_composition: bool) -> PowerHintSession {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let debug = perf::get_prop_int("vendor.debug.enable.adpf", 0) == 1;
         let adpf = game_top_app().map(|top_app| Adpf {
@@ -218,7 +218,7 @@ impl PowerHintSession {
         let session = PowerHintSession {
             id,
             debug,
-            laminar: Laminar::new(id, threads),
+            laminar: Laminar::new(id, threads, tracks_composition),
             state: Mutex::new(State { threads: threads.to_vec(), closed: false, active: true, adpf }),
         };
         session.set_target(duration_nanos);
@@ -412,7 +412,7 @@ mod tests {
         let session = PowerHintSession {
             id: u64::MAX,
             debug: false,
-            laminar: Laminar::new(u64::MAX, &[0]),
+            laminar: Laminar::new(u64::MAX, &[0], false),
             state: Mutex::new(State {
                 threads: vec![0],
                 closed: false,

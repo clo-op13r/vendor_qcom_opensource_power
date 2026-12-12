@@ -121,12 +121,13 @@ impl Power {
         &self,
         threads: &[i32],
         duration_nanos: i64,
+        tracks_composition: bool,
     ) -> binder::Result<(Strong<dyn IPowerHintSession>, u64)> {
         if threads.is_empty() {
             error!("Error: threadIds.size() shouldn't be 0");
             return Err(Status::new_exception(ExceptionCode::ILLEGAL_ARGUMENT, None));
         }
-        let session = PowerHintSession::new(threads, duration_nanos);
+        let session = PowerHintSession::new(threads, duration_nanos, tracks_composition);
         let id = session.id();
         Ok((BnPowerHintSession::new_binder(session, BinderFeatures::default()), id))
     }
@@ -195,7 +196,8 @@ impl IPower for Power {
         threadIds: &[i32],
         durationNanos: i64,
     ) -> binder::Result<Strong<dyn IPowerHintSession>> {
-        Ok(self.create_session(threadIds, durationNanos)?.0)
+        // The legacy API has no tag. Require GPU time in Laminar to track a frame stream.
+        Ok(self.create_session(threadIds, durationNanos, true)?.0)
     }
 
     fn getHintSessionPreferredRate(&self) -> binder::Result<i64> {
@@ -217,7 +219,8 @@ impl IPower for Power {
         ) {
             return Err(unsupported());
         }
-        let (session, id) = self.create_session(threadIds, durationNanos)?;
+        let (session, id) =
+            self.create_session(threadIds, durationNanos, tag == SessionTag::SURFACEFLINGER)?;
         config.id = id as i64;
         Ok(session)
     }
