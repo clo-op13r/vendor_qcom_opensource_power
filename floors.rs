@@ -30,8 +30,8 @@ const BURST_MEMORY: Duration = Duration::from_millis(1000);
 const GPU_ROOM_RATIO: f64 = 0.5;
 // GPU limited: SurfaceFlinger composes on the GPU after its CPU work, so both add up.
 const GPU_LATE_SHARE: f64 = 0.5;
-// Lower one step only after about 200 ms of easy frames at 120 Hz.
-const GPU_QUIET_FRAMES_BEFORE_LOWERING: i32 = 24;
+// Lower one step after 200 ms of easy frames at any refresh rate.
+const GPU_QUIET_BEFORE_LOWERING: Duration = Duration::from_millis(200);
 
 pub struct Floors {
     target_nanos: i64,
@@ -43,7 +43,7 @@ pub struct Floors {
     last_burst_peak: i32,
     last_burst_end: Option<Instant>,
     pub gpu_level: usize,
-    gpu_quiet_frames: i32,
+    gpu_quiet_since: Option<Instant>,
 }
 
 impl Default for Floors {
@@ -57,7 +57,7 @@ impl Default for Floors {
             last_burst_peak: 0,
             last_burst_end: None,
             gpu_level: 0,
-            gpu_quiet_frames: 0,
+            gpu_quiet_since: None,
         }
     }
 }
@@ -119,6 +119,7 @@ impl Floors {
         self.burst_peak = self.burst_peak.max(self.floor);
 
         if gpu_nanos <= 0 {
+            self.gpu_quiet_since = None;
             return None;
         }
         let gpu_ratio = gpu_nanos as f64 / self.target_nanos as f64;
@@ -126,15 +127,15 @@ impl Floors {
         if gpu_ratio > 1.0 || (actual_ratio > 1.0 && gpu_ratio >= GPU_LATE_SHARE) {
             let far_behind = gpu_ratio > 1.5 || actual_ratio > 1.5;
             self.gpu_level = gpu_max_level.min(self.gpu_level + if far_behind { 2 } else { 1 });
-            self.gpu_quiet_frames = 0;
+            self.gpu_quiet_since = None;
         } else if gpu_ratio < GPU_ROOM_RATIO && actual_ratio < ROOM_RATIO {
-            self.gpu_quiet_frames += 1;
-            if self.gpu_quiet_frames >= GPU_QUIET_FRAMES_BEFORE_LOWERING {
+            let since = *self.gpu_quiet_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= GPU_QUIET_BEFORE_LOWERING {
                 self.gpu_level = self.gpu_level.saturating_sub(1);
-                self.gpu_quiet_frames = 0;
+                self.gpu_quiet_since = Some(now);
             }
         } else {
-            self.gpu_quiet_frames = 0;
+            self.gpu_quiet_since = None;
         }
         Some(self.gpu_level)
     }
@@ -171,7 +172,7 @@ impl Floors {
         self.floor = 0;
         self.quiet_frames = 0;
         self.gpu_level = 0;
-        self.gpu_quiet_frames = 0;
+        self.gpu_quiet_since = None;
     }
 }
 
@@ -246,10 +247,24 @@ mod tests {
         let now = Instant::now();
         assert_eq!(f.report(now, TARGET * 2, TARGET / 2, TARGET * 2, 3), Some(2));
         assert_eq!(f.report(now, TARGET * 2, TARGET / 2, TARGET * 2, 3), Some(3));
-        for _ in 0..GPU_QUIET_FRAMES_BEFORE_LOWERING - 1 {
-            assert_eq!(f.report(now, TARGET / 4, TARGET / 8, TARGET / 8, 3), Some(3));
+    }
+
+    #[test]
+    fn gpu_decay_uses_the_same_quiet_time_at_60_and_120_hz() {
+        for hz in [60, 120] {
+            let mut f = floors();
+            let now = Instant::now();
+            assert_eq!(f.report(now, TARGET * 2, TARGET / 2, TARGET * 2, 3), Some(2));
+
+            for frame in 0..(hz / 5) {
+                let at = now + Duration::from_nanos(frame * 1_000_000_000 / hz);
+                assert_eq!(f.report(at, TARGET / 4, TARGET / 8, TARGET / 8, 3), Some(2));
+            }
+
+            let deadline = now + Duration::from_millis(200);
+            assert_eq!(f.report(deadline, TARGET / 4, TARGET / 8, TARGET / 8, 3), Some(1));
+            assert_eq!(f.report(deadline, TARGET / 4, TARGET / 8, TARGET / 8, 3), Some(1));
         }
-        assert_eq!(f.report(now, TARGET / 4, TARGET / 8, TARGET / 8, 3), Some(2));
     }
 
     #[test]
