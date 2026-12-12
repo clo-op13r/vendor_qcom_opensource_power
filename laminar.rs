@@ -134,6 +134,11 @@ impl Laminar {
         self.state.lock().unwrap().floors.set_target(target_nanos);
     }
 
+    #[cfg(test)]
+    pub(crate) fn cpu_floor(&self) -> i32 {
+        self.state.lock().unwrap().floors.floor
+    }
+
     pub fn report(self: &Arc<Self>, actual_nanos: i64, cpu_nanos: i64, gpu_nanos: i64) {
         if EXPENSIVE_RENDERING.load(Ordering::Relaxed) {
             let now = monotonic_ns();

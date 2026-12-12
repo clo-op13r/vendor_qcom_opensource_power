@@ -301,7 +301,9 @@ impl IPowerHintSession for PowerHintSession {
 
     fn reportActualWorkDuration(&self, durations: &[WorkDuration]) -> binder::Result<()> {
         // The first of the longest, as the QTI HAL picked it.
-        if self.state.lock().unwrap().closed {
+        // Keep this guard through report() so pause and close cannot race the vote.
+        let state = self.state.lock().unwrap();
+        if state.closed || !state.active {
             return Ok(());
         }
         let Some(longest) = durations
@@ -353,8 +355,13 @@ impl IPowerHintSession for PowerHintSession {
             error!("Threads list is empty");
             return Err(Status::new_exception(ExceptionCode::ILLEGAL_ARGUMENT, None));
         }
-        self.hint(SessionHint::CPU_LOAD_RESET);
         let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return Ok(());
+        }
+        if state.active {
+            self.laminar.rebaseline();
+        }
         let State { threads, adpf, .. } = &mut *state;
         if let Some(adpf) = adpf.as_mut() {
             adpf.release_all(threads);
@@ -392,5 +399,42 @@ impl IPowerHintSession for PowerHintSession {
 
     fn getSessionConfig(&self) -> binder::Result<SessionConfig> {
         Ok(SessionConfig { id: self.id as i64 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_reports_do_not_boost_a_paused_or_closed_session() {
+        // A zero TID avoids writing any thread's scheduler attributes.
+        let session = PowerHintSession {
+            id: u64::MAX,
+            debug: false,
+            laminar: Laminar::new(u64::MAX, &[0]),
+            state: Mutex::new(State {
+                threads: vec![0],
+                closed: false,
+                active: true,
+                adpf: None,
+            }),
+        };
+        let overrun = [WorkDuration { durationNanos: 50_000_000, ..Default::default() }];
+        session.reportActualWorkDuration(&overrun).unwrap();
+        assert!(session.laminar.cpu_floor() > 0);
+
+        session.pause().unwrap();
+        session.setThreads(&[0]).unwrap();
+        session.reportActualWorkDuration(&overrun).unwrap();
+        assert_eq!(session.laminar.cpu_floor(), 0);
+
+        session.resume().unwrap();
+        session.reportActualWorkDuration(&overrun).unwrap();
+        assert!(session.laminar.cpu_floor() > 0);
+
+        session.close().unwrap();
+        session.reportActualWorkDuration(&overrun).unwrap();
+        assert_eq!(session.laminar.cpu_floor(), 0);
     }
 }
