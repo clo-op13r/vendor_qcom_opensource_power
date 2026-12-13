@@ -22,7 +22,7 @@ const FREQUENCY_TABLES: [&str; 2] = [
 // Frequencies themselves are discovered from the driver, never copied from another SoC.
 const MIN_FLOOR_PERCENT: i64 = 45;
 /// Each vote expires on its own, including when CPU-only reports keep a session alive.
-pub const DEFAULT_LEASE: Duration = Duration::from_millis(250);
+pub(crate) use crate::floors::GPU_VOTE_LEASE as DEFAULT_LEASE;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Owner {

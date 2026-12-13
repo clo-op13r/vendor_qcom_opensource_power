@@ -30,6 +30,7 @@ const BURST_MEMORY: Duration = Duration::from_millis(1000);
 const GPU_ROOM_RATIO: f64 = 0.5;
 // GPU limited: SurfaceFlinger composes on the GPU after its CPU work, so both add up.
 const GPU_LATE_SHARE: f64 = 0.5;
+pub(crate) const GPU_VOTE_LEASE: Duration = Duration::from_millis(250);
 // Lower one step after 200 ms of easy frames at any refresh rate.
 const GPU_QUIET_BEFORE_LOWERING: Duration = Duration::from_millis(200);
 
@@ -44,6 +45,7 @@ pub struct Floors {
     last_burst_end: Option<Instant>,
     pub gpu_level: usize,
     gpu_quiet_since: Option<Instant>,
+    last_gpu_report: Option<Instant>,
 }
 
 impl Default for Floors {
@@ -58,6 +60,7 @@ impl Default for Floors {
             last_burst_end: None,
             gpu_level: 0,
             gpu_quiet_since: None,
+            last_gpu_report: None,
         }
     }
 }
@@ -122,6 +125,13 @@ impl Floors {
             self.gpu_quiet_since = None;
             return None;
         }
+        if self.last_gpu_report.replace(now).is_some_and(|last| {
+            now.saturating_duration_since(last) >= GPU_VOTE_LEASE
+        }) {
+            // The shared GPU vote has expired. Assess this workload from the baseline.
+            self.gpu_level = 0;
+            self.gpu_quiet_since = None;
+        }
         let gpu_ratio = gpu_nanos as f64 / self.target_nanos as f64;
         let actual_ratio = actual_nanos as f64 / self.target_nanos as f64;
         if gpu_ratio > 1.0 || (actual_ratio > 1.0 && gpu_ratio >= GPU_LATE_SHARE) {
@@ -173,6 +183,7 @@ impl Floors {
         self.quiet_frames = 0;
         self.gpu_level = 0;
         self.gpu_quiet_since = None;
+        self.last_gpu_report = None;
     }
 }
 
@@ -247,6 +258,21 @@ mod tests {
         let now = Instant::now();
         assert_eq!(f.report(now, TARGET * 2, TARGET / 2, TARGET * 2, 3), Some(2));
         assert_eq!(f.report(now, TARGET * 2, TARGET / 2, TARGET * 2, 3), Some(3));
+    }
+
+    #[test]
+    fn new_gpu_work_does_not_restore_an_expired_floor() {
+        let mut f = floors();
+        let now = Instant::now();
+        assert_eq!(f.report(now, TARGET * 2, TARGET / 2, TARGET * 2, 5), Some(2));
+        assert_eq!(
+            f.report(now + Duration::from_millis(100), TARGET / 2, TARGET / 2, 0, 5),
+            None
+        );
+        assert_eq!(
+            f.report(now + GPU_VOTE_LEASE, TARGET / 2, TARGET / 4, TARGET / 4, 5),
+            Some(0)
+        );
     }
 
     #[test]
