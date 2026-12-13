@@ -110,6 +110,8 @@ struct TaskLoadBoost {
 
 struct Adpf {
     top_app: String,
+    pipeline_enabled: bool,
+    efficiency_enabled: bool,
     pipeline_threads: usize,
     efficiency_threads: usize,
     boost: TaskLoadBoost,
@@ -137,6 +139,7 @@ impl Adpf {
         if sum != 0 {
             let mut resources: Vec<i32> = threads
                 .iter()
+                .filter(|&&tid| tid > 0)
                 .take(MAX_TLB_THREADS)
                 .flat_map(|&tid| {
                     let value = (sum.abs() & 0x7F) | if sum < 0 { 0x80 } else { 0 } | (tid << 8);
@@ -153,14 +156,14 @@ impl Adpf {
     }
 
     fn release_pipeline(&mut self, threads: &[i32]) {
-        for &tid in threads.iter().take(self.pipeline_threads).filter(|&&tid| tid != 0) {
+        for &tid in threads.iter().filter(|&&tid| tid > 0).take(self.pipeline_threads) {
             perf::hint(VENDOR_HINT_PICARD_LOW_LAT, &self.top_app, tid, 0);
         }
         self.pipeline_threads = 0;
     }
 
     fn release_low_cpu_util(&mut self, threads: &[i32]) {
-        for &tid in threads.iter().take(self.efficiency_threads).filter(|&&tid| tid != 0) {
+        for &tid in threads.iter().filter(|&&tid| tid > 0).take(self.efficiency_threads) {
             perf::hint(VENDOR_HINT_PICARD_HIGH_CPUUTIL, &self.top_app, tid, 0);
         }
         self.efficiency_threads = 0;
@@ -170,15 +173,30 @@ impl Adpf {
     fn hint_threads(&self, threads: &[i32], hint_id: i32, max: usize) -> usize {
         threads
             .iter()
-            .filter(|&&tid| tid != 0)
+            .filter(|&&tid| tid > 0)
             .take(max)
             .take_while(|&&tid| perf::hint(hint_id, &self.top_app, tid, 2) != -1)
             .count()
     }
 
     fn release_all(&mut self, threads: &[i32]) {
+        self.release_boost();
         self.release_low_cpu_util(threads);
         self.release_pipeline(threads);
+    }
+
+    fn apply_modes(&mut self, threads: &[i32]) {
+        if self.efficiency_enabled {
+            self.efficiency_threads =
+                self.hint_threads(threads, VENDOR_HINT_PICARD_HIGH_CPUUTIL, MAX_THREADS);
+        }
+        if self.pipeline_enabled {
+            self.pipeline_threads = self.hint_threads(
+                threads,
+                VENDOR_HINT_PICARD_LOW_LAT,
+                adpf_config().max_pipeline_threads,
+            );
+        }
     }
 
     fn load_changed(&self, value: i32, kind: i32) {
@@ -211,6 +229,8 @@ impl PowerHintSession {
         let debug = perf::get_prop_int("vendor.debug.enable.adpf", 0) == 1;
         let adpf = game_top_app().map(|top_app| Adpf {
             top_app,
+            pipeline_enabled: false,
+            efficiency_enabled: false,
             pipeline_threads: 0,
             efficiency_threads: 0,
             boost: TaskLoadBoost { handle: -1, sum: 0 },
@@ -245,7 +265,11 @@ impl PowerHintSession {
             return;
         }
         // CPU_LOAD_RESET must wake the session up if it is inactive.
-        if hint == SessionHint::CPU_LOAD_RESET {
+        if hint == SessionHint::CPU_LOAD_RESET && !state.active {
+            let State { threads, adpf, .. } = &mut *state;
+            if let Some(adpf) = adpf.as_mut() {
+                adpf.apply_modes(threads);
+            }
             state.active = true;
         }
         if !state.active {
@@ -276,7 +300,6 @@ impl PowerHintSession {
         self.laminar.reset();
         let State { threads, adpf, .. } = &mut *state;
         if let Some(adpf) = adpf.as_mut() {
-            adpf.release_boost();
             adpf.release_all(threads);
         }
         state.closed = true;
@@ -324,8 +347,12 @@ impl IPowerHintSession for PowerHintSession {
 
     fn pause(&self) -> binder::Result<()> {
         let mut state = self.state.lock().unwrap();
-        if !state.closed {
+        if !state.closed && state.active {
             self.laminar.reset();
+            let State { threads, adpf, .. } = &mut *state;
+            if let Some(adpf) = adpf.as_mut() {
+                adpf.release_all(threads);
+            }
             state.active = false;
         }
         Ok(())
@@ -333,7 +360,11 @@ impl IPowerHintSession for PowerHintSession {
 
     fn resume(&self) -> binder::Result<()> {
         let mut state = self.state.lock().unwrap();
-        if !state.closed {
+        if !state.closed && !state.active {
+            let State { threads, adpf, .. } = &mut *state;
+            if let Some(adpf) = adpf.as_mut() {
+                adpf.apply_modes(threads);
+            }
             state.active = true;
         }
         Ok(())
@@ -362,11 +393,16 @@ impl IPowerHintSession for PowerHintSession {
         if state.active {
             self.laminar.rebaseline();
         }
-        let State { threads, adpf, .. } = &mut *state;
+        let State { threads, adpf, active, .. } = &mut *state;
         if let Some(adpf) = adpf.as_mut() {
             adpf.release_all(threads);
         }
         *threads = threadIds.to_vec();
+        if *active {
+            if let Some(adpf) = adpf.as_mut() {
+                adpf.apply_modes(threads);
+            }
+        }
         self.laminar.set_threads(threadIds);
         Ok(())
     }
@@ -374,19 +410,24 @@ impl IPowerHintSession for PowerHintSession {
     fn setMode(&self, mode: SessionMode, enabled: bool) -> binder::Result<()> {
         debug!("session {} mode {mode:?} {enabled}", self.id);
         let mut state = self.state.lock().unwrap();
-        let State { threads, adpf, .. } = &mut *state;
+        if state.closed {
+            return Ok(());
+        }
+        let State { threads, adpf, active, .. } = &mut *state;
         let Some(adpf) = adpf.as_mut() else { return Ok(()) };
         match mode {
             SessionMode::POWER_EFFICIENCY => {
+                adpf.efficiency_enabled = enabled;
                 adpf.release_low_cpu_util(threads);
-                if enabled {
+                if enabled && *active {
                     adpf.efficiency_threads =
                         adpf.hint_threads(threads, VENDOR_HINT_PICARD_HIGH_CPUUTIL, MAX_THREADS);
                 }
             }
             SessionMode::GRAPHICS_PIPELINE => {
+                adpf.pipeline_enabled = enabled;
                 adpf.release_pipeline(threads);
-                if enabled {
+                if enabled && *active {
                     let max = adpf_config().max_pipeline_threads;
                     adpf.pipeline_threads =
                         adpf.hint_threads(threads, VENDOR_HINT_PICARD_LOW_LAT, max);
