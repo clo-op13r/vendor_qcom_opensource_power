@@ -78,12 +78,17 @@ fn c_string(value: &str) -> CString {
     CString::new(value).unwrap_or_default()
 }
 
-/// A perf hint for `pkg`. Returns the lock handle, or -1.
+/// Returned by `libperfgluelayer.so` after dispatching an async hint to `liblearningmodule.so`
+/// when `libqti-perfd.so` has no `perfboostsconfig.xml` boost for it (e.g. LM-only PICARD hints).
+pub const HINT_UNSUPPORTED_BOOST: i32 = -2;
+
+/// A perf hint for `pkg`. Returns the lock handle, `HINT_UNSUPPORTED_BOOST` if dispatched only
+/// to the learning module, or another negative error.
 pub fn hint(hint_id: i32, pkg: &str, duration: i32, kind: i32) -> i32 {
     let (_lock, client) = client();
     let Some(f) = client.hint else { return -1 };
     let handle = f(hint_id, c_string(pkg).as_ptr(), duration, kind);
-    if handle < 0 {
+    if handle < 0 && handle != HINT_UNSUPPORTED_BOOST {
         error!("Failed to send perf hint for hint_id: {hint_id:#X}");
     }
     handle
@@ -94,7 +99,7 @@ pub fn hint_enable(hint_id: i32, duration: i32) -> i32 {
     let (_lock, client) = client();
     let Some(f) = client.hint else { return 0 };
     let handle = f(hint_id, PKG.as_ptr(), duration, -1);
-    if handle == -1 {
+    if handle < 0 {
         error!("Failed to acquire lock for hint_id: {hint_id:#X}");
     }
     handle
@@ -136,7 +141,7 @@ pub fn lock_acquire(handle: i32, duration: i32, resources: &mut [i32]) -> i32 {
     let (_lock, client) = client();
     let Some(f) = client.lock_acq else { return handle };
     let handle = f(handle, duration, resources.as_mut_ptr(), resources.len() as c_int);
-    if handle == -1 {
+    if handle < 0 {
         error!("Failed to acquire lock");
     }
     handle

@@ -82,22 +82,33 @@ fn boost_eligible() -> bool {
 static TOP_APP_HINT_FAILURES: AtomicI32 = AtomicI32::new(0);
 const TOP_APP_HINT_MAX_FAILURES: i32 = 3;
 
+fn hint_succeeded(handle: i32) -> bool {
+    handle >= 0 || handle == perf::HINT_UNSUPPORTED_BOOST
+}
+
+fn record_top_app_hint_result(failures: &AtomicI32, handle: i32) -> bool {
+    if !hint_succeeded(handle) {
+        if failures.load(Ordering::Relaxed) >= 0
+            && failures.fetch_add(1, Ordering::Relaxed) + 1 == TOP_APP_HINT_MAX_FAILURES
+        {
+            info!("The perf HAL has no top app hint, game detection is off");
+        }
+        return false;
+    }
+    failures.store(-1, Ordering::Relaxed);
+    true
+}
+
 /// The top app, when the perf HAL classifies it as a game. ADPF hints only apply to those.
 fn game_top_app() -> Option<String> {
     if TOP_APP_HINT_FAILURES.load(Ordering::Relaxed) >= TOP_APP_HINT_MAX_FAILURES {
         return None;
     }
     let name = perf::sync_request(VENDOR_FEEDBACK_TOPAPP_NAME)?;
-    if perf::hint(VENDOR_HINT_PICARD_TOP_APP, &name, 0, 0) == -1 {
-        if TOP_APP_HINT_FAILURES.load(Ordering::Relaxed) >= 0
-            && TOP_APP_HINT_FAILURES.fetch_add(1, Ordering::Relaxed) + 1
-                == TOP_APP_HINT_MAX_FAILURES
-        {
-            info!("The perf HAL has no top app hint, game detection is off");
-        }
+    let handle = perf::hint(VENDOR_HINT_PICARD_TOP_APP, &name, 0, 0);
+    if !record_top_app_hint_result(&TOP_APP_HINT_FAILURES, handle) {
         return None;
     }
-    TOP_APP_HINT_FAILURES.store(-1, Ordering::Relaxed);
     (perf::get_feedback(VENDOR_FEEDBACK_WORKLOAD_TYPE, &name) == GAME_WORKLOAD_TYPE).then_some(name)
 }
 
@@ -175,7 +186,7 @@ impl Adpf {
             .iter()
             .filter(|&&tid| tid > 0)
             .take(max)
-            .take_while(|&&tid| perf::hint(hint_id, &self.top_app, tid, 2) != -1)
+            .take_while(|&&tid| hint_succeeded(perf::hint(hint_id, &self.top_app, tid, 2)))
             .count()
     }
 
@@ -477,5 +488,27 @@ mod tests {
         session.close().unwrap();
         session.reportActualWorkDuration(&overrun).unwrap();
         assert_eq!(session.laminar.cpu_floor(), 0);
+    }
+
+    #[test]
+    fn top_app_hint_treats_lm_dispatch_as_success_and_hal_errors_as_failure() {
+        let lm_only = AtomicI32::new(0);
+        assert!(record_top_app_hint_result(&lm_only, perf::HINT_UNSUPPORTED_BOOST));
+        assert_eq!(lm_only.load(Ordering::Relaxed), -1);
+
+        let failures = AtomicI32::new(0);
+        assert!(!record_top_app_hint_result(&failures, -3));
+        assert_eq!(failures.load(Ordering::Relaxed), 1);
+        assert!(!record_top_app_hint_result(&failures, -1));
+        assert_eq!(failures.load(Ordering::Relaxed), 2);
+        assert!(!record_top_app_hint_result(&failures, -3));
+        assert_eq!(failures.load(Ordering::Relaxed), TOP_APP_HINT_MAX_FAILURES);
+
+        assert!(record_top_app_hint_result(&failures, 0));
+        assert_eq!(failures.load(Ordering::Relaxed), -1);
+        assert!(record_top_app_hint_result(&failures, perf::HINT_UNSUPPORTED_BOOST));
+        assert_eq!(failures.load(Ordering::Relaxed), -1);
+        assert!(!record_top_app_hint_result(&failures, -1));
+        assert_eq!(failures.load(Ordering::Relaxed), -1);
     }
 }
