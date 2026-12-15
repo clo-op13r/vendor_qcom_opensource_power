@@ -96,6 +96,28 @@ pub fn interaction(duration_ms: i32) {
     gpu::vote(Owner::Interaction, 1, lease);
 }
 
+#[derive(Default)]
+struct CpuFloorVotes(HashMap<i32, HashMap<Owner, i32>>);
+
+impl CpuFloorVotes {
+    fn update(&mut self, tid: i32, owner: Owner, floor: i32) -> Option<i32> {
+        let votes = self.0.entry(tid).or_default();
+        let previous = votes.values().copied().max().unwrap_or(0);
+        if floor == 0 {
+            votes.remove(&owner);
+        } else {
+            votes.insert(owner, floor);
+        }
+        let effective = votes.values().copied().max().unwrap_or(0);
+        if votes.is_empty() {
+            self.0.remove(&tid);
+        }
+        (previous != effective).then_some(effective)
+    }
+}
+
+static CPU_FLOOR_VOTES: OnceLock<Mutex<CpuFloorVotes>> = OnceLock::new();
+
 struct State {
     threads: Vec<i32>,
     floors: Floors,
@@ -104,12 +126,16 @@ struct State {
 }
 
 impl State {
-    fn apply(&mut self, value: i32) {
+    fn apply(&mut self, owner: Owner, value: i32) {
         if !should_apply(self.applied, value) {
             return;
         }
+        // Multiple HWUI sessions can share a RenderThread. Serialize changes to its effective floor.
+        let mut votes = CPU_FLOOR_VOTES.get_or_init(Mutex::default).lock().unwrap();
         for &tid in self.threads.iter().filter(|&&tid| tid > 0) {
-            set_util_min(tid, value);
+            if let Some(floor) = votes.update(tid, owner, value) {
+                set_util_min(tid, floor);
+            }
         }
         self.applied = Some(value);
     }
@@ -136,10 +162,10 @@ impl Laminar {
     pub fn set_threads(&self, threads: &[i32]) {
         let mut state = self.state.lock().unwrap();
         let floor = state.applied.unwrap_or(0);
-        state.apply(0);
+        state.apply(self.owner, 0);
         state.threads = threads.to_vec();
         state.applied = None;
-        state.apply(floor);
+        state.apply(self.owner, floor);
     }
 
     pub fn set_target(&self, target_nanos: i64) {
@@ -165,7 +191,7 @@ impl Laminar {
             let max_level = gpu::steps_hz().len() - 1;
             let gpu_level = state.floors.report(now, actual_nanos, cpu_nanos, gpu_nanos, max_level);
             let floor = state.floors.floor;
-            state.apply(floor);
+            state.apply(self.owner, floor);
             // Under the session lock, so an older report cannot resurrect a vote after reset().
             if let Some(level) = gpu_level {
                 gpu::vote(self.owner, level, gpu::DEFAULT_LEASE);
@@ -181,7 +207,7 @@ impl Laminar {
             state.last_activity = now;
             change(&mut state.floors, now);
             let floor = state.floors.floor;
-            state.apply(floor);
+            state.apply(self.owner, floor);
         }
         self.arm_idle();
     }
@@ -201,7 +227,7 @@ impl Laminar {
     pub fn reset(&self) {
         let mut state = self.state.lock().unwrap();
         state.floors.reset();
-        state.apply(0);
+        state.apply(self.owner, 0);
         gpu::vote(self.owner, 0, gpu::DEFAULT_LEASE);
     }
 
@@ -213,7 +239,7 @@ impl Laminar {
             return;
         }
         state.floors.end_burst(now);
-        state.apply(0);
+        state.apply(self.owner, 0);
         gpu::vote(self.owner, 0, gpu::DEFAULT_LEASE);
     }
 
@@ -275,5 +301,37 @@ fn idle_loop() {
             }
             None => timer.changed.wait(deadlines).unwrap(),
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn releasing_the_strongest_floor_retains_the_other_session() {
+        let mut votes = CpuFloorVotes::default();
+        let first = Owner::Session(1);
+        let second = Owner::Session(2);
+
+        assert_eq!(votes.update(42, first, 384), Some(384));
+        assert_eq!(votes.update(42, second, 640), Some(640));
+        assert_eq!(votes.update(42, second, 0), Some(384));
+        assert_eq!(votes.update(42, first, 0), Some(0));
+        assert!(votes.0.is_empty());
+    }
+
+    #[test]
+    fn independent_threads_and_weaker_votes_do_not_reset_the_active_floor() {
+        let mut votes = CpuFloorVotes::default();
+        let first = Owner::Session(1);
+        let second = Owner::Session(2);
+
+        assert_eq!(votes.update(42, first, 640), Some(640));
+        assert_eq!(votes.update(42, second, 384), None);
+        assert_eq!(votes.update(43, second, 384), Some(384));
+        assert_eq!(votes.update(42, second, 0), None);
+        assert_eq!(votes.update(43, second, 0), Some(0));
+        assert_eq!(votes.update(42, first, 320), Some(320));
     }
 }

@@ -300,10 +300,11 @@ impl IPowerHintSession for PowerHintSession {
     }
 
     fn reportActualWorkDuration(&self, durations: &[WorkDuration]) -> binder::Result<()> {
-        // The first of the longest, as the QTI HAL picked it.
-        if self.state.lock().unwrap().closed {
+        let state = self.state.lock().unwrap();
+        if state.closed || !state.active {
             return Ok(());
         }
+        // The first of the longest, as the QTI HAL picked it.
         let Some(longest) = durations
             .iter()
             .reduce(|max, d| if d.durationNanos > max.durationNanos { d } else { max })
