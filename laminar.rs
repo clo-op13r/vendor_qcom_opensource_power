@@ -7,11 +7,14 @@
 //! (uclamp.min) when frames run over the target and lowering it again when they have room.
 //! Sessions that report GPU time (SurfaceFlinger) also vote for a GPU frequency floor.
 
+use crate::cpu::{ApplyError, CpuFloorVotes};
 use crate::floors::{should_apply, Floors, MAX_FLOOR};
 use crate::gpu::{self, Owner};
+use android_hardware_power::aidl::android::hardware::power::{
+    SessionMode::SessionMode, SessionTag::SessionTag,
+};
 use log::warn;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -48,7 +51,7 @@ struct SchedAttr {
     sched_util_max: u32,
 }
 
-fn set_util_min(tid: i32, value: i32) {
+fn set_util_min(tid: i32, value: i32) -> Result<(), ApplyError> {
     let attr = SchedAttr {
         size: std::mem::size_of::<SchedAttr>() as u32,
         sched_flags: SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MIN,
@@ -57,16 +60,53 @@ fn set_util_min(tid: i32, value: i32) {
         ..Default::default()
     };
     // SAFETY: `attr` is a valid sched_attr that outlives the call; the kernel only reads it.
-    if unsafe { libc::syscall(libc::SYS_sched_setattr, tid, &attr as *const SchedAttr, 0) } != 0 {
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::ESRCH) {
-            warn!("sched_setattr uclamp.min {value} on {tid}: {e}");
+    if unsafe { libc::syscall(libc::SYS_sched_setattr, tid, &attr as *const SchedAttr, 0) } == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => Err(ApplyError::Gone),
+        Some(libc::EAGAIN | libc::EINTR | libc::EBUSY) => Err(ApplyError::Retry),
+        _ => {
+            warn!("sched_setattr uclamp.min {value} on {tid}: {error}");
+            Err(ApplyError::Rejected)
         }
     }
 }
 
-static EXPENSIVE_RENDERING: AtomicBool = AtomicBool::new(false);
-static LAST_EXPENSIVE_FRAME_NS: AtomicI64 = AtomicI64::new(i64::MIN / 2);
+#[derive(Default)]
+struct ExpensiveRendering {
+    enabled: bool,
+    last_frame: Option<Instant>,
+    renewals: u64,
+}
+
+impl ExpensiveRendering {
+    fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.last_frame = None;
+        }
+    }
+
+    fn report(&mut self, tag: SessionTag, now: Instant) -> bool {
+        if !self.enabled || tag != SessionTag::SURFACEFLINGER {
+            return false;
+        }
+        let last = self.last_frame.replace(now);
+        if last.is_some_and(|last| now.saturating_duration_since(last) < EXPENSIVE_STREAM_GAP) {
+            self.renewals += 1;
+            return true;
+        }
+        false
+    }
+}
+
+static EXPENSIVE_RENDERING: OnceLock<Mutex<ExpensiveRendering>> = OnceLock::new();
+
+fn expensive_rendering() -> &'static Mutex<ExpensiveRendering> {
+    EXPENSIVE_RENDERING.get_or_init(Mutex::default)
+}
 
 fn expensive_rendering_step() -> usize {
     static STEP: OnceLock<usize> = OnceLock::new();
@@ -76,14 +116,10 @@ fn expensive_rendering_step() -> usize {
     })
 }
 
-fn monotonic_ns() -> i64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_nanos() as i64
-}
-
 /// Sent just before SurfaceFlinger composes blur or a color conversion on the GPU.
 pub fn set_expensive_rendering(expected: bool) {
-    EXPENSIVE_RENDERING.store(expected, Ordering::Relaxed);
+    let mut state = expensive_rendering().lock().unwrap();
+    state.set_enabled(expected);
     if !expected {
         gpu::vote(Owner::ExpensiveRendering, 0, EXPENSIVE_RENDERING_LEASE);
     }
@@ -96,64 +132,75 @@ pub fn interaction(duration_ms: i32) {
     gpu::vote(Owner::Interaction, 1, lease);
 }
 
-#[derive(Default)]
-struct CpuFloorVotes(HashMap<i32, HashMap<Owner, i32>>);
-
-impl CpuFloorVotes {
-    fn update(&mut self, tid: i32, owner: Owner, floor: i32) -> Option<i32> {
-        let votes = self.0.entry(tid).or_default();
-        let previous = votes.values().copied().max().unwrap_or(0);
-        if floor == 0 {
-            votes.remove(&owner);
-        } else {
-            votes.insert(owner, floor);
-        }
-        let effective = votes.values().copied().max().unwrap_or(0);
-        if votes.is_empty() {
-            self.0.remove(&tid);
-        }
-        (previous != effective).then_some(effective)
-    }
+fn cpu_votes() -> &'static Mutex<CpuFloorVotes> {
+    static VOTES: OnceLock<Mutex<CpuFloorVotes>> = OnceLock::new();
+    VOTES.get_or_init(Mutex::default)
 }
 
-static CPU_FLOOR_VOTES: OnceLock<Mutex<CpuFloorVotes>> = OnceLock::new();
+pub fn dump(output: &mut dyn std::io::Write) -> std::io::Result<()> {
+    let stats = cpu_votes().lock().unwrap().counts;
+    let (enabled, renewals) = {
+        let state = expensive_rendering().lock().unwrap();
+        (state.enabled, state.renewals)
+    };
+    writeln!(
+        output,
+        "CPU floor changes: requested={} applied={} failed={} expired_sessions={}",
+        stats.requested, stats.applied, stats.failed, stats.expired
+    )?;
+    writeln!(output, "Expensive rendering: enabled={enabled} compositor_renewals={renewals}")
+}
 
 struct State {
     threads: Vec<i32>,
     floors: Floors,
-    applied: Option<i32>,
+    requested: Option<i32>,
     last_activity: Instant,
 }
 
 impl State {
-    fn apply(&mut self, owner: Owner, value: i32) {
-        if !should_apply(self.applied, value) {
-            return;
+    fn update_votes<'a>(
+        id: u64, threads: impl Iterator<Item = &'a i32>, value: i32,
+    ) {
+        let mut votes = cpu_votes().lock().unwrap();
+        let now = Instant::now();
+        let mut retry = false;
+        for &tid in threads.filter(|&&tid| tid > 0) {
+            retry |= votes.update(tid, id, value, now, &mut set_util_min);
         }
-        // Multiple HWUI sessions can share a RenderThread. Serialize changes to its effective floor.
-        let mut votes = CPU_FLOOR_VOTES.get_or_init(Mutex::default).lock().unwrap();
-        for &tid in self.threads.iter().filter(|&&tid| tid > 0) {
-            if let Some(floor) = votes.update(tid, owner, value) {
-                set_util_min(tid, floor);
-            }
+        drop(votes);
+        if retry {
+            let timer = idle_timer();
+            let _deadlines = timer.deadlines.lock().unwrap();
+            timer.changed.notify_one();
         }
-        self.applied = Some(value);
+    }
+
+    fn apply(&mut self, id: u64, value: i32) {
+        if should_apply(self.requested, value) {
+            Self::update_votes(id, self.threads.iter(), value);
+            self.requested = Some(value);
+        }
     }
 }
 
 pub struct Laminar {
+    id: u64,
     owner: Owner,
+    tag: SessionTag,
     state: Mutex<State>,
 }
 
 impl Laminar {
-    pub fn new(id: u64, threads: &[i32]) -> Arc<Laminar> {
+    pub fn new(id: u64, threads: &[i32], tag: SessionTag) -> Arc<Laminar> {
         Arc::new(Laminar {
+            id,
             owner: Owner::Session(id),
+            tag,
             state: Mutex::new(State {
                 threads: threads.to_vec(),
                 floors: Floors::default(),
-                applied: None,
+                requested: None,
                 last_activity: Instant::now(),
             }),
         })
@@ -161,22 +208,34 @@ impl Laminar {
 
     pub fn set_threads(&self, threads: &[i32]) {
         let mut state = self.state.lock().unwrap();
-        let floor = state.applied.unwrap_or(0);
-        state.apply(self.owner, 0);
+        let floor = state.requested.unwrap_or(0);
+        State::update_votes(self.id, state.threads.iter().filter(|tid| !threads.contains(tid)), 0);
+        State::update_votes(self.id, threads.iter().filter(|tid| !state.threads.contains(tid)), floor);
         state.threads = threads.to_vec();
-        state.applied = None;
-        state.apply(self.owner, floor);
     }
 
     pub fn set_target(&self, target_nanos: i64) {
         self.state.lock().unwrap().floors.set_target(target_nanos);
     }
 
+    pub fn set_mode(&self, mode: SessionMode, enabled: bool) {
+        let mut state = self.state.lock().unwrap();
+        match mode {
+            SessionMode::POWER_EFFICIENCY => state.floors.set_power_efficiency(enabled),
+            SessionMode::GRAPHICS_PIPELINE => state.floors.set_graphics_pipeline(enabled),
+            _ => return,
+        }
+        let floor = state.floors.floor;
+        if state.requested.is_some_and(|requested| floor < requested) {
+            State::update_votes(self.id, state.threads.iter(), floor);
+            state.requested = Some(floor);
+        }
+    }
+
     pub fn report(self: &Arc<Self>, actual_nanos: i64, cpu_nanos: i64, gpu_nanos: i64) {
-        if EXPENSIVE_RENDERING.load(Ordering::Relaxed) {
-            let now = monotonic_ns();
-            let last = LAST_EXPENSIVE_FRAME_NS.swap(now, Ordering::Relaxed);
-            if now - last < EXPENSIVE_STREAM_GAP.as_nanos() as i64 {
+        if self.tag == SessionTag::SURFACEFLINGER {
+            let mut rendering = expensive_rendering().lock().unwrap();
+            if rendering.report(self.tag, Instant::now()) {
                 gpu::vote(
                     Owner::ExpensiveRendering,
                     expensive_rendering_step(),
@@ -191,7 +250,7 @@ impl Laminar {
             let max_level = gpu::steps_hz().len() - 1;
             let gpu_level = state.floors.report(now, actual_nanos, cpu_nanos, gpu_nanos, max_level);
             let floor = state.floors.floor;
-            state.apply(self.owner, floor);
+            state.apply(self.id, floor);
             // Under the session lock, so an older report cannot resurrect a vote after reset().
             if let Some(level) = gpu_level {
                 gpu::vote(self.owner, level, gpu::DEFAULT_LEASE);
@@ -207,7 +266,7 @@ impl Laminar {
             state.last_activity = now;
             change(&mut state.floors, now);
             let floor = state.floors.floor;
-            state.apply(self.owner, floor);
+            state.apply(self.id, floor);
         }
         self.arm_idle();
     }
@@ -227,7 +286,7 @@ impl Laminar {
     pub fn reset(&self) {
         let mut state = self.state.lock().unwrap();
         state.floors.reset();
-        state.apply(self.owner, 0);
+        state.apply(self.id, 0);
         gpu::vote(self.owner, 0, gpu::DEFAULT_LEASE);
     }
 
@@ -238,8 +297,11 @@ impl Laminar {
         if now.saturating_duration_since(state.last_activity) < IDLE_RESET {
             return;
         }
+        if state.requested.is_some_and(|floor| floor > 0) {
+            cpu_votes().lock().unwrap().counts.expired += 1;
+        }
         state.floors.end_burst(now);
-        state.apply(self.owner, 0);
+        state.apply(self.id, 0);
         gpu::vote(self.owner, 0, gpu::DEFAULT_LEASE);
     }
 
@@ -286,8 +348,13 @@ fn idle_loop() {
             expired.extend(session.upgrade());
             false
         });
-        if !expired.is_empty() {
+        let retry = cpu_votes().lock().unwrap().next_retry();
+        let retry_due = retry.is_some_and(|at| now >= at);
+        if !expired.is_empty() || retry_due {
             drop(deadlines);
+            if retry_due {
+                cpu_votes().lock().unwrap().retry(now, set_util_min);
+            }
             // Session locks are never taken under the timer lock.
             for session in expired {
                 session.reset_if_idle();
@@ -295,7 +362,7 @@ fn idle_loop() {
             deadlines = timer.deadlines.lock().unwrap();
             continue;
         }
-        deadlines = match deadlines.values().map(|&(deadline, _)| deadline).min() {
+        deadlines = match deadlines.values().map(|&(deadline, _)| deadline).chain(retry).min() {
             Some(next) => {
                 timer.changed.wait_timeout(deadlines, next.saturating_duration_since(now)).unwrap().0
             }
@@ -309,29 +376,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn releasing_the_strongest_floor_retains_the_other_session() {
-        let mut votes = CpuFloorVotes::default();
-        let first = Owner::Session(1);
-        let second = Owner::Session(2);
-
-        assert_eq!(votes.update(42, first, 384), Some(384));
-        assert_eq!(votes.update(42, second, 640), Some(640));
-        assert_eq!(votes.update(42, second, 0), Some(384));
-        assert_eq!(votes.update(42, first, 0), Some(0));
-        assert!(votes.0.is_empty());
+    fn app_frames_cannot_start_or_renew_expensive_rendering() {
+        let mut state = ExpensiveRendering::default();
+        state.set_enabled(true);
+        let now = Instant::now();
+        assert!(!state.report(SessionTag::HWUI, now));
+        assert!(!state.report(SessionTag::SURFACEFLINGER, now + Duration::from_millis(8)));
+        assert!(!state.report(SessionTag::APP, now + Duration::from_millis(16)));
+        assert_eq!(state.renewals, 0);
+        assert!(state.report(SessionTag::SURFACEFLINGER, now + Duration::from_millis(24)));
+        assert_eq!(state.renewals, 1);
     }
 
     #[test]
-    fn independent_threads_and_weaker_votes_do_not_reset_the_active_floor() {
-        let mut votes = CpuFloorVotes::default();
-        let first = Owner::Session(1);
-        let second = Owner::Session(2);
-
-        assert_eq!(votes.update(42, first, 640), Some(640));
-        assert_eq!(votes.update(42, second, 384), None);
-        assert_eq!(votes.update(43, second, 384), Some(384));
-        assert_eq!(votes.update(42, second, 0), None);
-        assert_eq!(votes.update(43, second, 0), Some(0));
-        assert_eq!(votes.update(42, first, 320), Some(320));
+    fn only_consecutive_compositor_frames_renew_a_lease() {
+        let mut state = ExpensiveRendering::default();
+        let now = Instant::now();
+        assert!(!state.report(SessionTag::SURFACEFLINGER, now));
+        state.set_enabled(true);
+        assert!(!state.report(SessionTag::SURFACEFLINGER, now));
+        assert!(!state.report(SessionTag::SURFACEFLINGER, now + EXPENSIVE_STREAM_GAP));
+        assert!(state.report(SessionTag::SURFACEFLINGER, now + EXPENSIVE_STREAM_GAP * 3 / 2));
+        state.set_enabled(false);
+        assert!(!state.report(SessionTag::SURFACEFLINGER, now + EXPENSIVE_STREAM_GAP * 3 / 2));
+        state.set_enabled(true);
+        assert!(!state.report(SessionTag::SURFACEFLINGER, now + EXPENSIVE_STREAM_GAP * 3 / 2));
+        assert_eq!(state.renewals, 1);
     }
 }

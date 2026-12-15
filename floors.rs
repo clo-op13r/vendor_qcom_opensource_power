@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 pub const MAX_FLOOR: i32 = 1024;
 const CEILING: i32 = 640;
+const EFFICIENT_CEILING: i32 = 384;
+const GRAPHICS_FLOOR: i32 = 192;
 const FUTILE_FRAMES: i32 = 8;
 // A frame over target raises the floor by this much of the full range per unit of overrun.
 const RAISE_GAIN: f64 = 1.5;
@@ -36,6 +38,8 @@ const GPU_QUIET_FRAMES_BEFORE_LOWERING: i32 = 24;
 pub struct Floors {
     target_nanos: i64,
     pub floor: i32,
+    power_efficient: bool,
+    graphics_pipeline: bool,
     quiet_frames: i32,
     futile_frames: i32,
     // Highest floor of the current burst, and of the last one once the session went idle.
@@ -51,6 +55,8 @@ impl Default for Floors {
         Floors {
             target_nanos: 16_666_666,
             floor: 0,
+            power_efficient: false,
+            graphics_pipeline: false,
             quiet_frames: 0,
             futile_frames: 0,
             burst_peak: 0,
@@ -69,6 +75,24 @@ impl Floors {
         }
     }
 
+    pub fn set_power_efficiency(&mut self, enabled: bool) {
+        self.power_efficient = enabled;
+        self.floor = self.floor.min(self.ceiling());
+        self.futile_frames = 0;
+    }
+
+    pub fn set_graphics_pipeline(&mut self, enabled: bool) {
+        self.graphics_pipeline = enabled;
+    }
+
+    fn ceiling(&self) -> i32 {
+        if self.power_efficient { EFFICIENT_CEILING } else { CEILING }
+    }
+
+    fn graphics_floor(&self) -> i32 {
+        if self.graphics_pipeline && !self.power_efficient { GRAPHICS_FLOOR } else { 0 }
+    }
+
     fn recent_burst(&self, now: Instant) -> bool {
         self.last_burst_end.is_some_and(|end| now.saturating_duration_since(end) < BURST_MEMORY)
     }
@@ -83,11 +107,13 @@ impl Floors {
         gpu_nanos: i64,
         gpu_max_level: usize,
     ) -> Option<usize> {
+        let ceiling = self.ceiling();
+        let graphics_floor = self.graphics_floor();
         // First frame after the session went idle. Sessions that send no CPU_LOAD_RESET, like
         // SurfaceFlinger's, start from the last burst's floor here like rebaseline() does.
         if self.floor == 0 && self.burst_peak == 0 && self.last_burst_peak > 0 && self.recent_burst(now)
         {
-            self.floor = CEILING.min(self.last_burst_peak * 3 / 4);
+            self.floor = ceiling.min(self.last_burst_peak * 3 / 4);
         }
 
         // The utilization floor only helps the CPU part of the work. When the session reports the
@@ -96,13 +122,13 @@ impl Floors {
         let ratio = cpu_work as f64 / self.target_nanos as f64;
         if ratio > 1.0 {
             self.quiet_frames = 0;
-            self.futile_frames += i32::from(self.floor >= CEILING);
-            if self.floor >= CEILING && self.futile_frames >= FUTILE_FRAMES {
-                self.floor = CEILING / 2;
+            self.futile_frames += i32::from(self.floor >= ceiling);
+            if self.floor >= ceiling && self.futile_frames >= FUTILE_FRAMES {
+                self.floor = ceiling / 2;
                 self.futile_frames = 0;
             } else {
                 let step = MIN_STEP.max((RAISE_GAIN * (ratio - 1.0) * MAX_FLOOR as f64) as i32);
-                self.floor = CEILING.min(self.floor.saturating_add(step));
+                self.floor = ceiling.min(self.floor.saturating_add(step));
             }
         } else if ratio < ROOM_RATIO {
             self.futile_frames = 0;
@@ -116,6 +142,7 @@ impl Floors {
             self.quiet_frames = 0;
             self.futile_frames = 0;
         }
+        self.floor = self.floor.max(graphics_floor);
         self.burst_peak = self.burst_peak.max(self.floor);
 
         if gpu_nanos <= 0 {
@@ -140,11 +167,11 @@ impl Floors {
     }
 
     pub fn load_up(&mut self) {
-        self.floor = self.floor.max(LOAD_UP_FLOOR.min(CEILING));
+        self.floor = self.floor.max(LOAD_UP_FLOOR.min(self.ceiling()));
     }
 
     pub fn load_spike(&mut self) {
-        self.floor = CEILING;
+        self.floor = self.ceiling();
     }
 
     /// CPU_LOAD_RESET: the coming work is unknown, start from a baseline floor.
@@ -153,7 +180,7 @@ impl Floors {
         if self.recent_burst(now) {
             floor = floor.max(self.last_burst_peak * 3 / 4);
         }
-        self.floor = CEILING.min(floor);
+        self.floor = self.ceiling().min(floor);
         self.futile_frames = 0;
         self.quiet_frames = 0;
         self.burst_peak = self.floor;
@@ -282,6 +309,39 @@ mod tests {
         f.end_burst(now);
         f.rebaseline(now);
         assert_eq!(f.floor, RESET_FLOOR.max(CEILING * 3 / 4));
+    }
+
+    #[test]
+    fn efficiency_lowers_an_existing_floor_and_caps_future_spikes() {
+        let mut f = floors();
+        f.load_spike();
+        f.set_power_efficiency(true);
+        assert_eq!(f.floor, EFFICIENT_CEILING);
+        f.load_up();
+        f.report(Instant::now(), TARGET * 3 / 2, 0, 0, 0);
+        assert_eq!(f.floor, EFFICIENT_CEILING);
+        f.set_power_efficiency(false);
+        f.load_spike();
+        assert_eq!(f.floor, CEILING);
+    }
+
+    #[test]
+    fn graphics_floor_requires_active_reports_and_yields_to_efficiency() {
+        let mut f = floors();
+        let now = Instant::now();
+        f.set_graphics_pipeline(true);
+        assert_eq!(f.floor, 0);
+        f.report(now, TARGET, 0, 0, 0);
+        assert_eq!(f.floor, GRAPHICS_FLOOR);
+        f.end_burst(now);
+        assert_eq!(f.floor, 0);
+        f.set_power_efficiency(true);
+        f.report(now + BURST_MEMORY, TARGET, 0, 0, 0);
+        assert_eq!(f.floor, 0);
+        f.set_power_efficiency(false);
+        f.set_graphics_pipeline(false);
+        f.report(now + BURST_MEMORY, TARGET, 0, 0, 0);
+        assert_eq!(f.floor, 0);
     }
 
     #[test]

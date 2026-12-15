@@ -9,6 +9,7 @@
 // The test build has no caller for main() and the service type.
 #![cfg_attr(test, allow(dead_code))]
 
+mod cpu;
 mod floors;
 mod gpu;
 mod laminar;
@@ -28,6 +29,8 @@ use android_hardware_power::aidl::android::hardware::power::{
     IPowerHintSession::{BnPowerHintSession, IPowerHintSession},
     Mode::Mode,
     SessionConfig::SessionConfig,
+    SessionHint::SessionHint,
+    SessionMode::SessionMode,
     SessionTag::SessionTag,
     SupportInfo::{
         CompositionDataSupportInfo::CompositionDataSupportInfo,
@@ -53,6 +56,40 @@ const GPU_HEADROOM_MIN: i32 = 3;
 const CPU_HEADROOM_TOTAL: i32 = 6;
 const HEADROOM_MIN_WINDOW_MS: i32 = 1000;
 const HEADROOM_MAX_WINDOW_MS: i32 = 60000;
+
+const SUPPORTED_SESSION_TAGS: [SessionTag; 6] = [
+    SessionTag::OTHER,
+    SessionTag::SURFACEFLINGER,
+    SessionTag::HWUI,
+    SessionTag::GAME,
+    SessionTag::APP,
+    SessionTag::SYSUI,
+];
+
+const SUPPORTED_SESSION_HINTS: [SessionHint; 6] = [
+    SessionHint::CPU_LOAD_UP,
+    SessionHint::CPU_LOAD_DOWN,
+    SessionHint::CPU_LOAD_RESET,
+    SessionHint::CPU_LOAD_RESUME,
+    SessionHint::CPU_LOAD_SPIKE,
+    SessionHint::GPU_LOAD_SPIKE,
+];
+
+const SUPPORTED_SESSION_MODES: [SessionMode; 2] =
+    [SessionMode::POWER_EFFICIENCY, SessionMode::GRAPHICS_PIPELINE];
+
+fn support_bits(values: impl IntoIterator<Item = i32>) -> i64 {
+    values.into_iter().fold(0, |mask, value| mask | 1 << value)
+}
+
+fn mode_supported(mode: Mode) -> bool {
+    power_ext::is_mode_supported(mode)
+        .unwrap_or(matches!(mode, Mode::EXPENSIVE_RENDERING | Mode::INTERACTIVE))
+}
+
+fn boost_supported(boost: Boost) -> bool {
+    power_ext::is_boost_supported(boost).unwrap_or(boost == Boost::INTERACTION)
+}
 
 static CPU_HEADROOM: OnceLock<bool> = OnceLock::new();
 static GPU_HEADROOM: OnceLock<bool> = OnceLock::new();
@@ -121,18 +158,23 @@ impl Power {
         &self,
         threads: &[i32],
         duration_nanos: i64,
+        tag: SessionTag,
     ) -> binder::Result<(Strong<dyn IPowerHintSession>, u64)> {
         if threads.is_empty() {
             error!("Error: threadIds.size() shouldn't be 0");
             return Err(Status::new_exception(ExceptionCode::ILLEGAL_ARGUMENT, None));
         }
-        let session = PowerHintSession::new(threads, duration_nanos);
+        let session = PowerHintSession::new(threads, duration_nanos, tag);
         let id = session.id();
         Ok((BnPowerHintSession::new_binder(session, BinderFeatures::default()), id))
     }
 }
 
-impl Interface for Power {}
+impl Interface for Power {
+    fn dump(&self, output: &mut dyn std::io::Write, _args: &[&std::ffi::CStr]) -> Result<(), binder::StatusCode> {
+        laminar::dump(output).map_err(|_| binder::StatusCode::FAILED_TRANSACTION)
+    }
+}
 
 #[allow(non_snake_case)]
 impl IPower for Power {
@@ -160,16 +202,7 @@ impl IPower for Power {
     }
 
     fn isModeSupported(&self, mode: Mode) -> binder::Result<bool> {
-        if let Some(supported) = power_ext::is_mode_supported(mode) {
-            return Ok(supported);
-        }
-        Ok(matches!(
-            mode,
-            Mode::EXPENSIVE_RENDERING
-                | Mode::INTERACTIVE
-                | Mode::SUSTAINED_PERFORMANCE
-                | Mode::FIXED_PERFORMANCE
-        ))
+        Ok(mode_supported(mode))
     }
 
     fn setBoost(&self, boost: Boost, durationMs: i32) -> binder::Result<()> {
@@ -183,10 +216,7 @@ impl IPower for Power {
     }
 
     fn isBoostSupported(&self, boost: Boost) -> binder::Result<bool> {
-        if let Some(supported) = power_ext::is_boost_supported(boost) {
-            return Ok(supported);
-        }
-        Ok(boost == Boost::INTERACTION)
+        Ok(boost_supported(boost))
     }
 
     fn createHintSession(
@@ -196,7 +226,7 @@ impl IPower for Power {
         threadIds: &[i32],
         durationNanos: i64,
     ) -> binder::Result<Strong<dyn IPowerHintSession>> {
-        Ok(self.create_session(threadIds, durationNanos)?.0)
+        Ok(self.create_session(threadIds, durationNanos, SessionTag::OTHER)?.0)
     }
 
     fn getHintSessionPreferredRate(&self) -> binder::Result<i64> {
@@ -212,13 +242,10 @@ impl IPower for Power {
         tag: SessionTag,
         config: &mut SessionConfig,
     ) -> binder::Result<Strong<dyn IPowerHintSession>> {
-        if !matches!(
-            tag,
-            SessionTag::OTHER | SessionTag::SURFACEFLINGER | SessionTag::HWUI | SessionTag::GAME
-        ) {
+        if !SUPPORTED_SESSION_TAGS.contains(&tag) {
             return Err(unsupported());
         }
-        let (session, id) = self.create_session(threadIds, durationNanos)?;
+        let (session, id) = self.create_session(threadIds, durationNanos, tag)?;
         config.id = id as i64;
         Ok(session)
     }
@@ -237,11 +264,11 @@ impl IPower for Power {
         // Each bit is the support of that value of the enum, from bit 0.
         Ok(SupportInfo {
             usesSessions: true,
-            boosts: 0,
-            modes: 0b10001100,
-            sessionHints: 0b1100001111,
-            sessionModes: 0b0011,
-            sessionTags: 0b001111,
+            boosts: support_bits(Boost::enum_values().into_iter().filter(|&b| boost_supported(b)).map(|b| b.get())),
+            modes: support_bits(Mode::enum_values().into_iter().filter(|&m| mode_supported(m)).map(|m| m.get())),
+            sessionHints: support_bits(SUPPORTED_SESSION_HINTS.map(|h| h.get())),
+            sessionModes: support_bits(SUPPORTED_SESSION_MODES.map(|m| m.get())),
+            sessionTags: support_bits(SUPPORTED_SESSION_TAGS.map(|t| t.get())),
             compositionData: CompositionDataSupportInfo {
                 isSupported: false,
                 disableGpuFences: false,
@@ -315,6 +342,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_capabilities_match_their_aidl_values() {
+        assert!(boost_supported(Boost::INTERACTION));
+        assert!(mode_supported(Mode::EXPENSIVE_RENDERING));
+        assert!(!mode_supported(Mode::FIXED_PERFORMANCE));
+        assert!(!mode_supported(Mode::SUSTAINED_PERFORMANCE));
+        assert_eq!(support_bits(SUPPORTED_SESSION_TAGS.map(|tag| tag.get())), 0b111111);
+        assert!(!SUPPORTED_SESSION_TAGS.contains(&SessionTag(-1)));
+    }
 
     #[test]
     fn headroom_window_bounds() {

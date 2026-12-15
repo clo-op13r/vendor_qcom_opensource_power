@@ -9,7 +9,8 @@ use crate::laminar::Laminar;
 use crate::perf;
 use android_hardware_power::aidl::android::hardware::power::{
     IPowerHintSession::IPowerHintSession, SessionConfig::SessionConfig,
-    SessionHint::SessionHint, SessionMode::SessionMode, WorkDuration::WorkDuration,
+    SessionHint::SessionHint, SessionMode::SessionMode, SessionTag::SessionTag,
+    WorkDuration::WorkDuration,
 };
 use binder::{ExceptionCode, Interface, Status};
 use log::{debug, error, info};
@@ -206,10 +207,13 @@ pub struct PowerHintSession {
 }
 
 impl PowerHintSession {
-    pub fn new(threads: &[i32], duration_nanos: i64) -> PowerHintSession {
+    pub fn new(threads: &[i32], duration_nanos: i64, tag: SessionTag) -> PowerHintSession {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let debug = perf::get_prop_int("vendor.debug.enable.adpf", 0) == 1;
-        let adpf = game_top_app().map(|top_app| Adpf {
+        let adpf = matches!(tag, SessionTag::GAME | SessionTag::OTHER)
+            .then(game_top_app)
+            .flatten()
+            .map(|top_app| Adpf {
             top_app,
             pipeline_threads: 0,
             efficiency_threads: 0,
@@ -218,7 +222,7 @@ impl PowerHintSession {
         let session = PowerHintSession {
             id,
             debug,
-            laminar: Laminar::new(id, threads),
+            laminar: Laminar::new(id, threads, tag),
             state: Mutex::new(State { threads: threads.to_vec(), closed: false, active: true, adpf }),
         };
         session.set_target(duration_nanos);
@@ -354,20 +358,28 @@ impl IPowerHintSession for PowerHintSession {
             error!("Threads list is empty");
             return Err(Status::new_exception(ExceptionCode::ILLEGAL_ARGUMENT, None));
         }
-        self.hint(SessionHint::CPU_LOAD_RESET);
         let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return Ok(());
+        }
         let State { threads, adpf, .. } = &mut *state;
         if let Some(adpf) = adpf.as_mut() {
             adpf.release_all(threads);
         }
         *threads = threadIds.to_vec();
         self.laminar.set_threads(threadIds);
+        self.laminar.rebaseline();
+        state.active = true;
         Ok(())
     }
 
     fn setMode(&self, mode: SessionMode, enabled: bool) -> binder::Result<()> {
         debug!("session {} mode {mode:?} {enabled}", self.id);
         let mut state = self.state.lock().unwrap();
+        if state.closed || !crate::SUPPORTED_SESSION_MODES.contains(&mode) {
+            return Ok(());
+        }
+        self.laminar.set_mode(mode, enabled);
         let State { threads, adpf, .. } = &mut *state;
         let Some(adpf) = adpf.as_mut() else { return Ok(()) };
         match mode {
