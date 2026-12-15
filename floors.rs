@@ -14,25 +14,25 @@ const FUTILE_FRAMES: i32 = 8;
 // A frame over target raises the floor by this much of the full range per unit of overrun.
 const RAISE_GAIN: f64 = 1.5;
 // Frames with room lower it more gently, so one quick frame does not drop a busy session.
-const LOWER_GAIN: f64 = 0.4;
+const LOWER_GAIN: f64 = 0.6;
 // Frames under this share of the target count as having room.
 const ROOM_RATIO: f64 = 0.75;
 const QUIET_FRAMES_BEFORE_LOWERING: i32 = 2;
 const MIN_STEP: i32 = 24;
 const APPLY_THRESHOLD: i32 = 16;
-const LOAD_UP_FLOOR: i32 = 512;
+const LOAD_UP_FLOOR: i32 = 384;
 // Floor for the first frames after CPU_LOAD_RESET, which have no history.
-const RESET_FLOOR: i32 = 384;
+const RESET_FLOOR: i32 = 256;
 // A burst that starts this soon after the previous one ended likely needs a similar floor.
-const BURST_MEMORY: Duration = Duration::from_millis(1000);
+const BURST_MEMORY: Duration = Duration::from_millis(500);
 
 // Frames with GPU time under this share of the target count as having room.
 const GPU_ROOM_RATIO: f64 = 0.5;
 // GPU limited: SurfaceFlinger composes on the GPU after its CPU work, so both add up.
 const GPU_LATE_SHARE: f64 = 0.5;
-pub(crate) const GPU_VOTE_LEASE: Duration = Duration::from_millis(250);
-// Lower one step after 200 ms of easy frames at any refresh rate.
-const GPU_QUIET_BEFORE_LOWERING: Duration = Duration::from_millis(200);
+pub(crate) const GPU_VOTE_LEASE: Duration = Duration::from_millis(150);
+// Lower one step after 120 ms of easy frames at any refresh rate.
+const GPU_QUIET_BEFORE_LOWERING: Duration = Duration::from_millis(120);
 
 pub struct Floors {
     target_nanos: i64,
@@ -227,8 +227,8 @@ mod tests {
         f.report(now, TARGET / 4, 0, 0, 0);
         assert_eq!(f.floor, CEILING);
         f.report(now, TARGET / 4, 0, 0, 0);
-        // 0.4 * 0.5 * 1024 = 204
-        assert_eq!(f.floor, CEILING - 204);
+        let expected_drop = (LOWER_GAIN * (ROOM_RATIO - 0.25) * MAX_FLOOR as f64) as i32;
+        assert_eq!(f.floor, CEILING - expected_drop);
     }
 
     #[test]
@@ -282,12 +282,13 @@ mod tests {
             let now = Instant::now();
             assert_eq!(f.report(now, TARGET * 2, TARGET / 2, TARGET * 2, 3), Some(2));
 
-            for frame in 0..(hz / 5) {
+            let quiet_frames = (hz * GPU_QUIET_BEFORE_LOWERING.as_millis() as u64) / 1000;
+            for frame in 0..quiet_frames {
                 let at = now + Duration::from_nanos(frame * 1_000_000_000 / hz);
                 assert_eq!(f.report(at, TARGET / 4, TARGET / 8, TARGET / 8, 3), Some(2));
             }
 
-            let deadline = now + Duration::from_millis(200);
+            let deadline = now + GPU_QUIET_BEFORE_LOWERING;
             assert_eq!(f.report(deadline, TARGET / 4, TARGET / 8, TARGET / 8, 3), Some(1));
             assert_eq!(f.report(deadline, TARGET / 4, TARGET / 8, TARGET / 8, 3), Some(1));
         }
