@@ -35,6 +35,14 @@ const GPU_LATE_SHARE: f64 = 0.5;
 // Lower one step only after about 200 ms of easy frames at 120 Hz.
 const GPU_QUIET_FRAMES_BEFORE_LOWERING: i32 = 24;
 
+#[derive(Clone, Copy)]
+pub enum GpuHint {
+    Up,
+    Down,
+    Reset,
+    Spike,
+}
+
 pub struct Floors {
     target_nanos: i64,
     pub floor: i32,
@@ -73,6 +81,10 @@ impl Floors {
         if target_nanos > 0 {
             self.target_nanos = target_nanos;
         }
+    }
+
+    pub fn target_nanos(&self) -> i64 {
+        self.target_nanos
     }
 
     pub fn set_power_efficiency(&mut self, enabled: bool) {
@@ -172,6 +184,33 @@ impl Floors {
 
     pub fn load_spike(&mut self) {
         self.floor = self.ceiling();
+    }
+
+    pub fn load_down(&mut self) {
+        self.floor = (self.floor / 2).max(self.graphics_floor());
+        self.quiet_frames = 0;
+        self.futile_frames = 0;
+    }
+
+    /// CPU_LOAD_RESUME: the work from before the session went idle is back.
+    pub fn resume(&mut self) {
+        let previous = self.burst_peak.max(self.last_burst_peak);
+        self.floor = self.floor.max(self.ceiling().min(previous));
+        self.burst_peak = self.burst_peak.max(self.floor);
+    }
+
+    /// Like the CPU hints, repeating a GPU hint does not raise the step further. `up` and `spike`
+    /// are the steps GPU_LOAD_UP and GPU_LOAD_SPIKE raise the session to at least.
+    pub fn gpu_hint(&mut self, hint: GpuHint, up: usize, spike: usize, gpu_max_level: usize) -> usize {
+        let level = match hint {
+            GpuHint::Up => self.gpu_level.max(up),
+            GpuHint::Down => self.gpu_level.saturating_sub(1),
+            GpuHint::Reset => 1,
+            GpuHint::Spike => self.gpu_level.max(spike),
+        };
+        self.gpu_level = level.min(gpu_max_level);
+        self.gpu_quiet_frames = 0;
+        self.gpu_level
     }
 
     /// CPU_LOAD_RESET: the coming work is unknown, start from a baseline floor.
@@ -342,6 +381,50 @@ mod tests {
         f.set_graphics_pipeline(false);
         f.report(now + BURST_MEMORY, TARGET, 0, 0, 0);
         assert_eq!(f.floor, 0);
+    }
+
+    #[test]
+    fn load_down_halves_but_keeps_the_graphics_floor() {
+        let mut f = floors();
+        f.load_spike();
+        f.load_down();
+        assert_eq!(f.floor, CEILING / 2);
+        f.set_graphics_pipeline(true);
+        f.load_down();
+        f.load_down();
+        assert_eq!(f.floor, GRAPHICS_FLOOR);
+    }
+
+    #[test]
+    fn resume_returns_to_the_last_burst_at_any_age() {
+        let mut f = floors();
+        let now = Instant::now();
+        f.resume();
+        assert_eq!(f.floor, 0);
+        f.load_up();
+        f.report(now, TARGET * 4 / 5, 0, 0, 0);
+        f.end_burst(now);
+        f.resume();
+        assert_eq!(f.floor, LOAD_UP_FLOOR);
+        f.set_power_efficiency(true);
+        f.resume();
+        assert_eq!(f.floor, EFFICIENT_CEILING);
+    }
+
+    #[test]
+    fn repeated_gpu_hints_do_not_ratchet() {
+        let mut f = floors();
+        assert_eq!(f.gpu_hint(GpuHint::Down, 2, 4, 5), 0);
+        for _ in 0..3 {
+            assert_eq!(f.gpu_hint(GpuHint::Spike, 2, 4, 5), 4);
+        }
+        assert_eq!(f.gpu_hint(GpuHint::Up, 2, 4, 5), 4);
+        assert_eq!(f.gpu_hint(GpuHint::Reset, 2, 4, 5), 1);
+        assert_eq!(f.gpu_hint(GpuHint::Up, 2, 4, 5), 2);
+        assert_eq!(f.gpu_hint(GpuHint::Up, 2, 4, 5), 2);
+        assert_eq!(f.gpu_hint(GpuHint::Down, 2, 4, 5), 1);
+        // No frequency table: no GPU votes at all.
+        assert_eq!(f.gpu_hint(GpuHint::Reset, 0, 0, 0), 0);
     }
 
     #[test]

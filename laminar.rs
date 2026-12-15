@@ -8,7 +8,7 @@
 //! Sessions that report GPU time (SurfaceFlinger) also vote for a GPU frequency floor.
 
 use crate::cpu::{ApplyError, CpuFloorVotes};
-use crate::floors::{should_apply, Floors, MAX_FLOOR};
+use crate::floors::{should_apply, Floors, GpuHint, MAX_FLOOR};
 use crate::gpu::{self, Owner};
 use android_hardware_power::aidl::android::hardware::power::{
     SessionMode::SessionMode, SessionTag::SessionTag,
@@ -30,6 +30,9 @@ const EXPENSIVE_STREAM_GAP: Duration = Duration::from_millis(50);
 // without it. Large panels set it: the governor ramps too slowly for a shade animation over blur,
 // whose own frames need most of the GPU there.
 const EXPENSIVE_RENDERING_GPU_PERCENT_PROP: &str = "ro.vendor.power.laminar.blur_gpu_percent";
+// GPU_LOAD_UP and GPU_LOAD_SPIKE raise the session's GPU step to these shares of the maximum clock.
+const GPU_LOAD_UP_PERCENT: i64 = 60;
+const GPU_LOAD_SPIKE_PERCENT: i64 = 80;
 // Input events renew the touch vote about every 100 ms while a finger is down.
 const INTERACTION_GPU_LEASE: Duration = Duration::from_millis(150);
 
@@ -137,6 +140,11 @@ fn cpu_votes() -> &'static Mutex<CpuFloorVotes> {
     VOTES.get_or_init(Mutex::default)
 }
 
+fn sessions() -> &'static Mutex<HashMap<u64, Weak<Laminar>>> {
+    static SESSIONS: OnceLock<Mutex<HashMap<u64, Weak<Laminar>>>> = OnceLock::new();
+    SESSIONS.get_or_init(Mutex::default)
+}
+
 pub fn dump(output: &mut dyn std::io::Write) -> std::io::Result<()> {
     let stats = cpu_votes().lock().unwrap().counts;
     let (enabled, renewals) = {
@@ -148,7 +156,25 @@ pub fn dump(output: &mut dyn std::io::Write) -> std::io::Result<()> {
         "CPU floor changes: requested={} applied={} failed={} expired_sessions={}",
         stats.requested, stats.applied, stats.failed, stats.expired
     )?;
-    writeln!(output, "Expensive rendering: enabled={enabled} compositor_renewals={renewals}")
+    writeln!(output, "Expensive rendering: enabled={enabled} compositor_renewals={renewals}")?;
+    let mut live: Vec<Arc<Laminar>> =
+        sessions().lock().unwrap().values().filter_map(Weak::upgrade).collect();
+    live.sort_by_key(|session| session.id);
+    writeln!(output, "Sessions: {}", live.len())?;
+    for session in live {
+        let state = session.state.lock().unwrap();
+        writeln!(
+            output,
+            "  id={} tag={} threads={:?} cpu_floor={} gpu_step={} target_ns={}",
+            session.id,
+            format!("{:?}", session.tag).trim_start_matches("r#"),
+            state.threads,
+            state.requested.unwrap_or(0),
+            state.floors.gpu_level,
+            state.floors.target_nanos(),
+        )?;
+    }
+    Ok(())
 }
 
 struct State {
@@ -193,7 +219,7 @@ pub struct Laminar {
 
 impl Laminar {
     pub fn new(id: u64, threads: &[i32], tag: SessionTag) -> Arc<Laminar> {
-        Arc::new(Laminar {
+        let laminar = Arc::new(Laminar {
             id,
             owner: Owner::Session(id),
             tag,
@@ -203,7 +229,9 @@ impl Laminar {
                 requested: None,
                 last_activity: Instant::now(),
             }),
-        })
+        });
+        sessions().lock().unwrap().insert(id, Arc::downgrade(&laminar));
+        laminar
     }
 
     pub fn set_threads(&self, threads: &[i32]) {
@@ -283,6 +311,29 @@ impl Laminar {
         self.update(Floors::rebaseline);
     }
 
+    pub fn load_down(self: &Arc<Self>) {
+        self.update(|f, _| f.load_down());
+    }
+
+    pub fn resume(self: &Arc<Self>) {
+        self.update(|f, _| f.resume());
+    }
+
+    pub fn gpu_hint(self: &Arc<Self>, hint: GpuHint) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.last_activity = Instant::now();
+            let level = state.floors.gpu_hint(
+                hint,
+                gpu::step_at_percent(GPU_LOAD_UP_PERCENT),
+                gpu::step_at_percent(GPU_LOAD_SPIKE_PERCENT),
+                gpu::steps_hz().len() - 1,
+            );
+            gpu::vote(self.owner, level, gpu::DEFAULT_LEASE);
+        }
+        self.arm_idle();
+    }
+
     pub fn reset(&self) {
         let mut state = self.state.lock().unwrap();
         state.floors.reset();
@@ -316,6 +367,7 @@ impl Laminar {
 impl Drop for Laminar {
     fn drop(&mut self) {
         self.reset();
+        sessions().lock().unwrap().remove(&self.id);
     }
 }
 

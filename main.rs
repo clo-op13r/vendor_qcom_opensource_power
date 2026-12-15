@@ -66,12 +66,16 @@ const SUPPORTED_SESSION_TAGS: [SessionTag; 6] = [
     SessionTag::SYSUI,
 ];
 
-const SUPPORTED_SESSION_HINTS: [SessionHint; 6] = [
+// Every session acts on these, see PowerHintSession::hint().
+const SUPPORTED_SESSION_HINTS: [SessionHint; 9] = [
     SessionHint::CPU_LOAD_UP,
     SessionHint::CPU_LOAD_DOWN,
     SessionHint::CPU_LOAD_RESET,
     SessionHint::CPU_LOAD_RESUME,
     SessionHint::CPU_LOAD_SPIKE,
+    SessionHint::GPU_LOAD_UP,
+    SessionHint::GPU_LOAD_DOWN,
+    SessionHint::GPU_LOAD_RESET,
     SessionHint::GPU_LOAD_SPIKE,
 ];
 
@@ -351,6 +355,8 @@ mod tests {
         assert!(!mode_supported(Mode::SUSTAINED_PERFORMANCE));
         assert_eq!(support_bits(SUPPORTED_SESSION_TAGS.map(|tag| tag.get())), 0b111111);
         assert!(!SUPPORTED_SESSION_TAGS.contains(&SessionTag(-1)));
+        // POWER_EFFICIENCY (4) is a session mode now, not a hint.
+        assert_eq!(support_bits(SUPPORTED_SESSION_HINTS.map(|hint| hint.get())), 0b11_1110_1111);
     }
 
     #[test]

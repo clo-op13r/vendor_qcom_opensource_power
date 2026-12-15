@@ -5,6 +5,7 @@
 
 //! Hint sessions: Laminar for every session, plus the QTI ADPF hints for game sessions.
 
+use crate::floors::GpuHint;
 use crate::laminar::Laminar;
 use crate::perf;
 use android_hardware_power::aidl::android::hardware::power::{
@@ -248,18 +249,24 @@ impl PowerHintSession {
         if state.closed {
             return;
         }
-        // CPU_LOAD_RESET must wake the session up if it is inactive.
-        if hint == SessionHint::CPU_LOAD_RESET {
+        // CPU_LOAD_RESET and CPU_LOAD_RESUME must wake the session up if it is inactive.
+        if matches!(hint, SessionHint::CPU_LOAD_RESET | SessionHint::CPU_LOAD_RESUME) {
             state.active = true;
         }
         if !state.active {
             return;
         }
         match hint {
-            SessionHint::CPU_LOAD_UP => return self.laminar.load_up(),
-            SessionHint::CPU_LOAD_SPIKE => return self.laminar.load_spike(),
-            SessionHint::CPU_LOAD_RESET => return self.laminar.rebaseline(),
-            _ => {}
+            SessionHint::CPU_LOAD_UP => self.laminar.load_up(),
+            SessionHint::CPU_LOAD_DOWN => self.laminar.load_down(),
+            SessionHint::CPU_LOAD_RESET => self.laminar.rebaseline(),
+            SessionHint::CPU_LOAD_RESUME => self.laminar.resume(),
+            SessionHint::CPU_LOAD_SPIKE => self.laminar.load_spike(),
+            SessionHint::GPU_LOAD_UP => self.laminar.gpu_hint(GpuHint::Up),
+            SessionHint::GPU_LOAD_DOWN => self.laminar.gpu_hint(GpuHint::Down),
+            SessionHint::GPU_LOAD_RESET => self.laminar.gpu_hint(GpuHint::Reset),
+            SessionHint::GPU_LOAD_SPIKE => self.laminar.gpu_hint(GpuHint::Spike),
+            _ => return,
         }
 
         let State { threads, adpf, .. } = &mut *state;
