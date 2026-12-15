@@ -246,9 +246,9 @@ impl IPower for Power {
         tag: SessionTag,
         config: &mut SessionConfig,
     ) -> binder::Result<Strong<dyn IPowerHintSession>> {
-        if !SUPPORTED_SESSION_TAGS.contains(&tag) {
-            return Err(unsupported());
-        }
+        // An unsupported tag must not fail: HintManagerService then stops passing tags for good and
+        // creates every later session with createHintSession, as OTHER.
+        let tag = if SUPPORTED_SESSION_TAGS.contains(&tag) { tag } else { SessionTag::OTHER };
         let (session, id) = self.create_session(threadIds, durationNanos, tag)?;
         config.id = id as i64;
         Ok(session)
