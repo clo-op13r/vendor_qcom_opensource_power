@@ -8,7 +8,7 @@
 //! Sessions that report GPU time (SurfaceFlinger) also vote for a GPU frequency floor.
 
 use crate::cpu::{ApplyError, CpuFloorVotes};
-use crate::floors::{should_apply, Floors, GpuHint, MAX_FLOOR};
+use crate::floors::{should_apply, Floors, GpuHint, Policy, MAX_FLOOR};
 use crate::gpu::{self, Owner};
 use android_hardware_power::aidl::android::hardware::power::{
     SessionMode::SessionMode, SessionTag::SessionTag,
@@ -135,6 +135,61 @@ pub fn interaction(duration_ms: i32) {
     gpu::vote(Owner::Interaction, 1, lease);
 }
 
+fn tag_name(tag: SessionTag) -> &'static str {
+    match tag {
+        SessionTag::SURFACEFLINGER => "sf",
+        SessionTag::HWUI => "hwui",
+        SessionTag::GAME => "game",
+        SessionTag::APP => "app",
+        SessionTag::SYSUI => "sysui",
+        _ => "other",
+    }
+}
+
+fn system_prop_int(name: &str, default: i32) -> i32 {
+    let Ok(name) = std::ffi::CString::new(name) else { return default };
+    let mut value = [0 as libc::c_char; libc::PROP_VALUE_MAX as usize];
+    // SAFETY: `name` is NUL terminated and `value` holds PROP_VALUE_MAX bytes.
+    let len = unsafe { libc::__system_property_get(name.as_ptr(), value.as_mut_ptr()) };
+    if len <= 0 {
+        return default;
+    }
+    // SAFETY: the property value is NUL terminated within `value`.
+    let value = unsafe { std::ffi::CStr::from_ptr(value.as_ptr()) };
+    value.to_str().ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+}
+
+extern "C" {
+    // bionic: changes whenever any system property changes.
+    fn __system_property_area_serial() -> u32;
+}
+
+/// The floor policy of a session tag: the defaults, or vendor.power.laminar.<tag>.ceiling,
+/// .reset_floor and .raise_gain_percent where a device or a test sets them. Read again after
+/// properties change, so live sessions follow.
+fn policy(tag: SessionTag) -> Policy {
+    static CACHE: Mutex<Option<(u32, HashMap<i32, Policy>)>> = Mutex::new(None);
+    // SAFETY: no arguments; reads the property area's serial.
+    let serial = unsafe { __system_property_area_serial() };
+    let mut cache = CACHE.lock().unwrap();
+    if cache.as_ref().is_none_or(|(cached, _)| *cached != serial) {
+        *cache = Some((serial, HashMap::new()));
+    }
+    let (_, policies) = cache.as_mut().unwrap();
+    *policies.entry(tag.0).or_insert_with(|| read_policy(tag))
+}
+
+fn read_policy(tag: SessionTag) -> Policy {
+    let defaults = Policy::default();
+    let prop = |name: &str, default: i32| {
+        system_prop_int(&format!("vendor.power.laminar.{}.{name}", tag_name(tag)), default)
+    };
+    let ceiling = prop("ceiling", defaults.ceiling).clamp(0, MAX_FLOOR);
+    let reset_floor = prop("reset_floor", defaults.reset_floor).clamp(0, ceiling);
+    let gain_percent = prop("raise_gain_percent", (defaults.raise_gain * 100.0).round() as i32);
+    Policy { ceiling, reset_floor, raise_gain: f64::from(gain_percent.clamp(10, 1000)) / 100.0 }
+}
+
 fn cpu_votes() -> &'static Mutex<CpuFloorVotes> {
     static VOTES: OnceLock<Mutex<CpuFloorVotes>> = OnceLock::new();
     VOTES.get_or_init(Mutex::default)
@@ -165,13 +220,14 @@ pub fn dump(output: &mut dyn std::io::Write) -> std::io::Result<()> {
         let state = session.state.lock().unwrap();
         writeln!(
             output,
-            "  id={} tag={} threads={:?} cpu_floor={} gpu_step={} target_ns={}",
+            "  id={} tag={} threads={:?} cpu_floor={} gpu_step={} target_ns={} policy={:?}",
             session.id,
             format!("{:?}", session.tag).trim_start_matches("r#"),
             state.threads,
             state.requested.unwrap_or(0),
             state.floors.gpu_level,
             state.floors.target_nanos(),
+            state.floors.policy(),
         )?;
     }
     Ok(())
@@ -225,7 +281,7 @@ impl Laminar {
             tag,
             state: Mutex::new(State {
                 threads: threads.to_vec(),
-                floors: Floors::default(),
+                floors: Floors::new(policy(tag)),
                 requested: None,
                 last_activity: Instant::now(),
             }),
@@ -275,6 +331,7 @@ impl Laminar {
             let mut state = self.state.lock().unwrap();
             let now = Instant::now();
             state.last_activity = now;
+            state.floors.set_policy(policy(self.tag));
             let max_level = gpu::steps_hz().len() - 1;
             let gpu_level = state.floors.report(now, actual_nanos, cpu_nanos, gpu_nanos, max_level);
             let floor = state.floors.floor;
@@ -292,6 +349,7 @@ impl Laminar {
             let mut state = self.state.lock().unwrap();
             let now = Instant::now();
             state.last_activity = now;
+            state.floors.set_policy(policy(self.tag));
             change(&mut state.floors, now);
             let floor = state.floors.floor;
             state.apply(self.id, floor);

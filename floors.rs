@@ -43,7 +43,22 @@ pub enum GpuHint {
     Spike,
 }
 
+/// The floor limits of one kind of session, see laminar::policy().
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Policy {
+    pub ceiling: i32,
+    pub reset_floor: i32,
+    pub raise_gain: f64,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Policy { ceiling: CEILING, reset_floor: RESET_FLOOR, raise_gain: RAISE_GAIN }
+    }
+}
+
 pub struct Floors {
+    policy: Policy,
     target_nanos: i64,
     pub floor: i32,
     power_efficient: bool,
@@ -60,7 +75,14 @@ pub struct Floors {
 
 impl Default for Floors {
     fn default() -> Self {
+        Floors::new(Policy::default())
+    }
+}
+
+impl Floors {
+    pub fn new(policy: Policy) -> Self {
         Floors {
+            policy,
             target_nanos: 16_666_666,
             floor: 0,
             power_efficient: false,
@@ -74,9 +96,18 @@ impl Default for Floors {
             gpu_quiet_frames: 0,
         }
     }
-}
 
-impl Floors {
+    pub fn policy(&self) -> Policy {
+        self.policy
+    }
+
+    pub fn set_policy(&mut self, policy: Policy) {
+        if policy != self.policy {
+            self.policy = policy;
+            self.floor = self.floor.min(self.ceiling());
+        }
+    }
+
     pub fn set_target(&mut self, target_nanos: i64) {
         if target_nanos > 0 {
             self.target_nanos = target_nanos;
@@ -98,7 +129,11 @@ impl Floors {
     }
 
     fn ceiling(&self) -> i32 {
-        if self.power_efficient { EFFICIENT_CEILING } else { CEILING }
+        if self.power_efficient {
+            EFFICIENT_CEILING.min(self.policy.ceiling)
+        } else {
+            self.policy.ceiling
+        }
     }
 
     fn graphics_floor(&self) -> i32 {
@@ -139,7 +174,8 @@ impl Floors {
                 self.floor = ceiling / 2;
                 self.futile_frames = 0;
             } else {
-                let step = MIN_STEP.max((RAISE_GAIN * (ratio - 1.0) * MAX_FLOOR as f64) as i32);
+                let step =
+                    MIN_STEP.max((self.policy.raise_gain * (ratio - 1.0) * MAX_FLOOR as f64) as i32);
                 self.floor = ceiling.min(self.floor.saturating_add(step));
             }
         } else if ratio < ROOM_RATIO {
@@ -215,7 +251,7 @@ impl Floors {
 
     /// CPU_LOAD_RESET: the coming work is unknown, start from a baseline floor.
     pub fn rebaseline(&mut self, now: Instant) {
-        let mut floor = RESET_FLOOR;
+        let mut floor = self.policy.reset_floor;
         if self.recent_burst(now) {
             floor = floor.max(self.last_burst_peak * 3 / 4);
         }
@@ -425,6 +461,22 @@ mod tests {
         assert_eq!(f.gpu_hint(GpuHint::Down, 2, 4, 5), 1);
         // No frequency table: no GPU votes at all.
         assert_eq!(f.gpu_hint(GpuHint::Reset, 0, 0, 0), 0);
+    }
+
+    #[test]
+    fn policy_sets_ceiling_reset_floor_and_gain() {
+        let policy = Policy { ceiling: 800, reset_floor: 512, raise_gain: 3.0 };
+        let mut f = Floors::new(policy);
+        f.set_target(TARGET);
+        f.rebaseline(Instant::now());
+        assert_eq!(f.floor, 512);
+        // 3.0 * 0.05 * 1024
+        f.report(Instant::now(), TARGET * 105 / 100, 0, 0, 0);
+        assert_eq!(f.floor, 512 + 153);
+        f.load_spike();
+        assert_eq!(f.floor, 800);
+        f.set_power_efficiency(true);
+        assert_eq!(f.floor, EFFICIENT_CEILING);
     }
 
     #[test]
