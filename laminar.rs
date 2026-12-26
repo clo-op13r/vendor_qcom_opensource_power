@@ -35,6 +35,7 @@ const GPU_LOAD_UP_PERCENT: i64 = 60;
 const GPU_LOAD_SPIKE_PERCENT: i64 = 80;
 // Input events renew the touch vote about every 100 ms while a finger is down.
 const INTERACTION_GPU_LEASE: Duration = Duration::from_millis(150);
+const MAX_INTERACTION_GPU_LEASE: Duration = Duration::from_millis(1000);
 
 const SCHED_FLAG_KEEP_ALL: u64 = 0x18;
 const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
@@ -77,13 +78,17 @@ fn set_util_min(tid: i32, value: i32) -> Result<(), ApplyError> {
             Some(libc::ESRCH) => return Err(ApplyError::Gone),
             Some(libc::EAGAIN | libc::EINTR | libc::EBUSY) => return Err(ApplyError::Retry),
             Some(libc::EINVAL) if attempt < 2 => continue,
+            Some(libc::EINVAL) => {
+                warn!("sched_setattr uclamp.min {value} on {tid}: {error}");
+                return Err(ApplyError::Retry);
+            }
             _ => {
                 warn!("sched_setattr uclamp.min {value} on {tid}: {error}");
                 return Err(ApplyError::Rejected);
             }
         }
     }
-    Err(ApplyError::Rejected)
+    Err(ApplyError::Retry)
 }
 
 #[derive(Default)]
@@ -140,8 +145,18 @@ pub fn set_expensive_rendering(expected: bool) {
 /// Touch input: hold a GPU floor briefly so the first frames of a gesture do not wait for the
 /// GPU clock to ramp up.
 pub fn interaction(duration_ms: i32) {
-    let lease = INTERACTION_GPU_LEASE.max(Duration::from_millis(duration_ms.max(0) as u64));
+    let lease = INTERACTION_GPU_LEASE
+        .max(Duration::from_millis(duration_ms.max(0) as u64))
+        .min(MAX_INTERACTION_GPU_LEASE);
     gpu::vote(Owner::Interaction, 1, lease);
+}
+
+/// Clears transient GPU floors when the display turns off.
+pub fn set_interactive(enabled: bool) {
+    if !enabled {
+        gpu::vote(Owner::Interaction, 0, Duration::ZERO);
+        gpu::vote(Owner::ExpensiveRendering, 0, Duration::ZERO);
+    }
 }
 
 fn tag_name(tag: SessionTag) -> &'static str {

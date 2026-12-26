@@ -75,8 +75,8 @@ pub fn levels_from_table(contents: &str) -> Option<Vec<i64>> {
 struct State {
     votes: HashMap<Owner, (usize, Instant)>,
     applied: usize,
-    /// The floor someone else had set before our first vote, restored after our last one.
-    baseline: Option<String>,
+    /// The exact frequency we last wrote to MIN_FREQ, cleared if unset or overwritten externally.
+    last_written_hz: Option<i64>,
     write_failed: bool,
 }
 
@@ -89,30 +89,55 @@ impl State {
         let top = self.top();
         if top == self.applied {
             if top == 0 {
-                self.baseline = None;
+                self.last_written_hz = None;
             }
             return;
         }
-        if self.applied == 0 && self.baseline.is_none() {
-            match fs::read_to_string(MIN_FREQ) {
-                Ok(baseline) => self.baseline = Some(baseline),
-                Err(e) => {
-                    if !self.write_failed {
-                        warn!("Cannot read GPU minimum frequency: {e}");
+        if top == 0 {
+            if let Some(written) = self.last_written_hz {
+                let current = match fs::read_to_string(MIN_FREQ) {
+                    Ok(raw) => raw.trim().parse::<i64>().ok(),
+                    Err(e) => {
+                        if !self.write_failed {
+                            warn!("Cannot read GPU minimum frequency: {e}");
+                        }
+                        self.write_failed = true;
+                        return;
                     }
-                    self.write_failed = true;
-                    return;
+                };
+                if current == Some(written) {
+                    if let Err(e) = fs::write(MIN_FREQ, "0") {
+                        if !self.write_failed {
+                            warn!("Cannot clear GPU minimum frequency: {e}");
+                        }
+                        self.write_failed = true;
+                        return;
+                    }
                 }
             }
+            self.write_failed = false;
+            self.last_written_hz = None;
+            self.applied = 0;
+            return;
         }
-        let baseline = self.baseline.clone().unwrap_or_default();
-        // Do not lower a higher floor that another owner had already requested.
-        let value = if top == 0 {
-            baseline
-        } else {
-            steps_hz()[top].max(baseline.trim().parse().unwrap_or(0)).to_string()
+        let target = steps_hz()[top];
+        let current = match fs::read_to_string(MIN_FREQ) {
+            Ok(raw) => raw.trim().parse::<i64>().unwrap_or(0),
+            Err(e) => {
+                if !self.write_failed {
+                    warn!("Cannot read GPU minimum frequency: {e}");
+                }
+                self.write_failed = true;
+                return;
+            }
         };
-        if let Err(e) = fs::write(MIN_FREQ, &value) {
+        // Do not clobber or take ownership of a higher/equal floor set externally.
+        if current >= target && self.last_written_hz != Some(current) {
+            self.write_failed = false;
+            self.applied = top;
+            return;
+        }
+        if let Err(e) = fs::write(MIN_FREQ, target.to_string()) {
             if !self.write_failed {
                 warn!("Cannot write GPU minimum frequency: {e}");
             }
@@ -120,10 +145,8 @@ impl State {
             return;
         }
         self.write_failed = false;
+        self.last_written_hz = Some(target);
         self.applied = top;
-        if top == 0 {
-            self.baseline = None;
-        }
     }
 }
 

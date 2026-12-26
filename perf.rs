@@ -159,5 +159,5 @@ pub fn get_prop(name: &str, default: &str) -> String {
 }
 
 pub fn get_prop_int(name: &str, default: i32) -> i32 {
-    get_prop(name, &default.to_string()).trim().parse().unwrap_or(0)
+    get_prop(name, &default.to_string()).trim().parse().unwrap_or(default)
 }

@@ -189,12 +189,20 @@ impl IPower for Power {
         }
         match mode {
             Mode::EXPENSIVE_RENDERING => {
+                if !enabled {
+                    laminar::set_expensive_rendering(false);
+                }
                 if expensive_rendering_supported() {
                     self.set_expensive_rendering(enabled);
                 }
-                laminar::set_expensive_rendering(enabled);
+                if enabled {
+                    laminar::set_expensive_rendering(true);
+                }
             }
             Mode::INTERACTIVE => {
+                if !enabled {
+                    laminar::set_interactive(false);
+                }
                 perf::hint_enable(
                     if enabled { VENDOR_HINT_DISPLAY_ON } else { VENDOR_HINT_DISPLAY_OFF },
                     0,

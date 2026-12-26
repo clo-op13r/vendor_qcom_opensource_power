@@ -140,7 +140,7 @@ impl Floors {
     }
 
     fn graphics_floor(&self) -> i32 {
-        if self.graphics_pipeline && !self.power_efficient { GRAPHICS_FLOOR } else { 0 }
+        if self.graphics_pipeline && !self.power_efficient { GRAPHICS_FLOOR.min(self.ceiling()) } else { 0 }
     }
 
     fn recent_burst(&self, now: Instant) -> bool {

@@ -66,6 +66,9 @@ fn boost_eligible() -> bool {
     static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
 
     let config = adpf_config();
+    if config.max_boost_count == 0 {
+        return false;
+    }
     let now = Instant::now();
     let mut window = WINDOW.lock().unwrap();
     match window.as_mut() {
@@ -133,7 +136,7 @@ impl Adpf {
             }
             perf::release(self.boost.handle);
         }
-        self.boost.handle = -1;
+        self.boost = TaskLoadBoost { handle: -1, sum: 0 };
 
         let mut handle = -1;
         if sum != 0 {
@@ -155,14 +158,14 @@ impl Adpf {
     }
 
     fn release_pipeline(&mut self, threads: &[i32]) {
-        for &tid in threads.iter().take(self.pipeline_threads).filter(|&&tid| tid != 0) {
+        for &tid in threads.iter().filter(|&&tid| tid != 0).take(self.pipeline_threads) {
             perf::hint(VENDOR_HINT_PICARD_LOW_LAT, &self.top_app, tid, 0);
         }
         self.pipeline_threads = 0;
     }
 
     fn release_low_cpu_util(&mut self, threads: &[i32]) {
-        for &tid in threads.iter().take(self.efficiency_threads).filter(|&&tid| tid != 0) {
+        for &tid in threads.iter().filter(|&&tid| tid != 0).take(self.efficiency_threads) {
             perf::hint(VENDOR_HINT_PICARD_HIGH_CPUUTIL, &self.top_app, tid, 0);
         }
         self.efficiency_threads = 0;
@@ -335,6 +338,9 @@ impl IPowerHintSession for PowerHintSession {
     fn pause(&self) -> binder::Result<()> {
         let mut state = self.state.lock().unwrap();
         if !state.closed {
+            if let Some(adpf) = state.adpf.as_mut() {
+                adpf.release_boost();
+            }
             self.laminar.reset();
             state.active = false;
         }
@@ -372,6 +378,7 @@ impl IPowerHintSession for PowerHintSession {
         let State { threads, adpf, .. } = &mut *state;
         if let Some(adpf) = adpf.as_mut() {
             adpf.release_all(threads);
+            adpf.release_boost();
         }
         *threads = threadIds.to_vec();
         self.laminar.set_threads(threadIds);
