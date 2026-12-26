@@ -62,19 +62,28 @@ fn set_util_min(tid: i32, value: i32) -> Result<(), ApplyError> {
         sched_util_max: MAX_FLOOR as u32,
         ..Default::default()
     };
-    // SAFETY: `attr` is a valid sched_attr that outlives the call; the kernel only reads it.
-    if unsafe { libc::syscall(libc::SYS_sched_setattr, tid, &attr as *const SchedAttr, 0) } == 0 {
-        return Ok(());
-    }
-    let error = std::io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::ESRCH) => Err(ApplyError::Gone),
-        Some(libc::EAGAIN | libc::EINTR | libc::EBUSY) => Err(ApplyError::Retry),
-        _ => {
-            warn!("sched_setattr uclamp.min {value} on {tid}: {error}");
-            Err(ApplyError::Rejected)
+    // sys_sched_setattr reads task params for SCHED_FLAG_KEEP_PARAMS before
+    // locking the runqueue, so a concurrent SCHED_FIFO <-> SCHED_NORMAL
+    // transition (e.g. RenderThread) can transiently return EINVAL.
+    for attempt in 0..3 {
+        // SAFETY: `attr` is a valid sched_attr that outlives the call; the kernel only reads it.
+        if unsafe { libc::syscall(libc::SYS_sched_setattr, tid, &attr as *const SchedAttr, 0) }
+            == 0
+        {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ESRCH) => return Err(ApplyError::Gone),
+            Some(libc::EAGAIN | libc::EINTR | libc::EBUSY) => return Err(ApplyError::Retry),
+            Some(libc::EINVAL) if attempt < 2 => continue,
+            _ => {
+                warn!("sched_setattr uclamp.min {value} on {tid}: {error}");
+                return Err(ApplyError::Rejected);
+            }
         }
     }
+    Err(ApplyError::Rejected)
 }
 
 #[derive(Default)]
